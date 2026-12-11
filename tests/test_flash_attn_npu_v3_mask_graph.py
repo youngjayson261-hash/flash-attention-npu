@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from flash_attn_npu_3 import (
+    fa3_custom_mask,
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
     get_scheduler_metadata,
@@ -141,25 +142,27 @@ def _run_paged(
     packed_keep=None,
     max_seqlen_q=max(Q_LENGTHS),
 ):
-    kwargs = {}
-    if use_mask:
-        kwargs["attn_mask"] = mask
-    if packed_keep is not None:
-        kwargs["attn_mask_packed_keep"] = packed_keep
-    return flash_attn_with_kvcache(
-        inputs["query"],
-        inputs["key_cache"],
-        inputs["value_cache"],
-        cache_seqlens=inputs["cache_seqlens"],
-        page_table=inputs["page_table"],
-        cu_seqlens_q=inputs["cu_seqlens_q"],
-        max_seqlen_q=max_seqlen_q,
-        softmax_scale=HEAD_SIZE**-0.5,
-        causal=False,
-        scheduler_metadata=metadata,
-        return_softmax_lse=True,
-        **kwargs,
-    )[0]
+    custom_mask = packed_keep if packed_keep is not None else (mask if use_mask else None)
+
+    def call():
+        return flash_attn_with_kvcache(
+            inputs["query"],
+            inputs["key_cache"],
+            inputs["value_cache"],
+            cache_seqlens=inputs["cache_seqlens"],
+            page_table=inputs["page_table"],
+            cu_seqlens_q=inputs["cu_seqlens_q"],
+            max_seqlen_q=max_seqlen_q,
+            softmax_scale=HEAD_SIZE**-0.5,
+            causal=False,
+            scheduler_metadata=metadata,
+            return_softmax_lse=True,
+        )[0]
+
+    if custom_mask is None:
+        return call()
+    with fa3_custom_mask(custom_mask):
+        return call()
 
 
 def _assert_close(actual, expected, dtype):
