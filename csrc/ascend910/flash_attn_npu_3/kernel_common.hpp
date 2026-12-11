@@ -64,6 +64,12 @@ enum class MaskType : uint32_t {
     NO_MASK = 0,
     MASK_CAUSAL = 1,
     MASK_BAND = 2,
+    // User-supplied tree mask (TND forward only). Runtime maskType comparisons in
+    // the scheduler/kernel treat it exactly like NO_MASK for task enumeration
+    // (full tile walk; never enters the causal == 1U / band == 2U fast paths and
+    // is not MASK_SWA), while the MASK_TREE kernel specialization applies the
+    // int8 [total_q, max_seqlen_k] device mask in the softmax epilogue.
+    MASK_TREE = 3,
     MASK_SWA = 4
 };
 
@@ -96,6 +102,15 @@ struct FAIKernelParams {
     // MLA absorbed decode only: the latent (nope) query. nullptr selects the
     // regular non-MLA QK head dim.
     GM_ADDR qv;
+    // MASK_TREE only, optional packed fast path: LSB-first packed-keep mask
+    // (uint8, 1 bit per S column, 1=keep, 0=blocked). nullptr = not provided;
+    // the epilogue then consumes the int8 `mask` via the original
+    // Cast+Compares path. Non-null + byte-aligned tile offset = the staged
+    // bytes ARE the Select predicate (the Cast+Compares conversion is
+    // skipped); a misaligned tile (impossible with the current geometry:
+    // append-KV is rejected, tiles start at kvStackLen multiples) falls back
+    // to the int8 `mask`, which the host must then have provided.
+    GM_ADDR maskPacked;
 
     __aicore__ inline FAIKernelParams() {}
 
@@ -104,10 +119,11 @@ struct FAIKernelParams {
                                       GM_ADDR workSpace_, FAInferTilingParams tiling_, GM_ADDR kNew_ = nullptr,
                                       GM_ADDR vNew_ = nullptr, GM_ADDR seqUsedQ_ = nullptr,
                                       GM_ADDR seqUsedKv_ = nullptr, int64_t kvSeqlenAllocated_ = 0,
-                                      GM_ADDR qv_ = nullptr)
+                                      GM_ADDR qv_ = nullptr, GM_ADDR maskPacked_ = nullptr)
         : q(q_), k(k_), v(v_), mask(mask_), blockTables(blockTables_), actualQseqlen(actualQseqlen_),
           actualKvseqlen(actualKvseqlen_), o(o_), lse(lse_), workSpace(workSpace_), tiling(tiling_), kNew(kNew_),
-          vNew(vNew_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_), kvSeqlenAllocated(kvSeqlenAllocated_), qv(qv_)
+          vNew(vNew_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_), kvSeqlenAllocated(kvSeqlenAllocated_), qv(qv_),
+          maskPacked(maskPacked_)
     {}
 };
 
