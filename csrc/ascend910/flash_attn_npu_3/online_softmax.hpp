@@ -82,6 +82,11 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     static constexpr uint32_t TREE_STAGE_RING_DEPTH = 3U;
     // Slot bases in halves of the keep scratch (1 KiB = 512 halves each).
     static constexpr uint32_t TREE_STAGE_RING_HALVES[TREE_STAGE_RING_DEPTH] = {0U, 512U, 1024U};
+    // M12 packed-only staging ring: three 1.5 KiB slots span the full 4.5 KiB
+    // keep scratch (the int8-only fp16 cast buffer at +3 KiB and the two 64B
+    // predicate slots at +4 KiB are never touched on the packed path). Reuses
+    // the same three hard event IDs 5/6/7 and the same init/drain handshake.
+    static constexpr uint32_t TREE_PACKED_STAGE_RING_HALVES[TREE_STAGE_RING_DEPTH] = {0U, 768U, 1536U};
     // fp16 target of the UB-local int8->half row cast: 1 KiB at +3 KiB.
     static constexpr uint32_t TREE_CAST_UB_HALVES = 1536U;
     // Numeric values 5/6/7 (the EVENT_IDn macros are not yet defined at class
@@ -344,7 +349,8 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                                               uint32_t& tokenIssue, uint32_t& ringIssue, uint32_t rowNumCurLoop,
                                               uint32_t rowsPerChunk, uint32_t qSBlockSize, uint64_t maskTokenBase,
                                               uint32_t maskColBase, uint64_t maskRowStride, uint32_t copyBytes,
-                                              uint32_t copyBlocks)
+                                              uint32_t copyBlocks, uint32_t dstStrideBlocks,
+                                              const uint32_t* stageSlotHalves)
     {
         if (rIssue >= rowNumCurLoop) {
             return;
@@ -352,15 +358,17 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         // Consecutive S-tile rows are consecutive tokens until the head block
         // wraps; a run shares one 2D block copy. Offsets are plain bytes
         // (1 raw mask byte per S column, 32B-aligned row stride and tile
-        // origin).
+        // origin). Packed tiles place each staged row at a 128B-aligned UB
+        // pitch via dstStrideBlocks; int8 rows keep dstStride=0 (packed).
         const uint32_t chunkRows =
             AscendC::Std::min(AscendC::Std::min(rowsPerChunk, rowNumCurLoop - rIssue), qSBlockSize - tokenIssue);
         const uint64_t srcOffset = (maskTokenBase + tokenIssue) * maskRowStride + maskColBase;
         const uint32_t eventId = TREE_STAGE_RING_EVENT[ringIssue];
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventId);
-        AscendC::DataCopy(treeMaskUbTensor8[TREE_STAGE_RING_HALVES[ringIssue] * 2U], gMask[srcOffset],
+        AscendC::DataCopy(treeMaskUbTensor8[stageSlotHalves[ringIssue] * 2U], gMask[srcOffset],
                           AscendC::DataCopyParams(static_cast<uint16_t>(chunkRows), static_cast<uint16_t>(copyBlocks),
-                                                  static_cast<uint16_t>((maskRowStride - copyBytes) / 32U), 0));
+                                                  static_cast<uint16_t>((maskRowStride - copyBytes) / 32U),
+                                                  static_cast<uint16_t>(dstStrideBlocks)));
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventId);
         rIssue += chunkRows;
         tokenIssue += chunkRows;
@@ -373,7 +381,9 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     __aicore__ inline void ApplyTreeMask(AscendC::GlobalTensor<uint8_t>& gMask, uint32_t sUbOffset,
                                          uint32_t rowNumCurLoop, uint32_t columnNum, uint32_t columnNumRound,
                                          uint32_t rowOffset, uint32_t qSBlockSize, uint64_t maskTokenBase,
-                                         uint32_t maskColBase, uint64_t maskRowStride)
+                                         uint32_t maskColBase, uint64_t maskRowStride,
+                                         AscendC::GlobalTensor<uint8_t>& gMaskPacked, uint64_t packedMaskRowStride,
+                                         bool usePackedMask, uint32_t totalTaskNum = 0xFFFFFFFFU)
     {
         // Geometry is in bytes of the B3 raw int8 mask row (1B per S column;
         // the host uploads the user's 1=blocked mask directly with a
@@ -386,15 +396,53 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         // bytes. Lanes past columnNum only ever land in numerically excluded
         // S padding lanes; the host pad bytes are 1 = blocked, giving those
         // lanes -3.0e38f exactly as the old 0-pad did.
-        const uint32_t availBytes = static_cast<uint32_t>(maskRowStride) - maskColBase;
-        const uint32_t copyBytes = AscendC::Std::min(RoundUp(columnNumRound, 32U), availBytes);
+        //
+        // M11 packed fast path: maskColBase is ALSO the tile's bit offset in
+        // the packed-keep mask (1 bit per S column). When it is byte-aligned
+        // the tile's predicate bytes start at maskColBase/8 in a packed row
+        // and the staged keep-bits feed the Select directly -- the uint8->
+        // half Cast and the EQ-0 Compares below are skipped (they only exist
+        // because dav_2201 has no native int8/uint8 vector compare; packed
+        // bits need no conversion at all). Row byte pitch, row stride and the
+        // staging clamp follow the same rules as the int8 path, in packed
+        // byte units. Tile origins on this path are always kvStackLen
+        // multiples (append-KV is rejected for MASK_TREE), i.e. 512-column
+        // aligned, so the byte-alignment condition is a per-tile generic
+        // guard: a misaligned tile (only reachable if the tile geometry ever
+        // changes) falls back to the int8 path, which the host guarantees by
+        // requiring the int8 mask whenever a misalignment risk exists.
+        const bool packedTile = usePackedMask && ((maskColBase & 7U) == 0U);
+        const uint64_t stageRowStride = packedTile ? packedMaskRowStride : maskRowStride;
+        const uint32_t stageColBase = packedTile ? (maskColBase / 8U) : maskColBase;
+        const uint32_t availBytes = static_cast<uint32_t>(stageRowStride) - stageColBase;
+        // int8 stages RoundUp(columnNumRound, 32B); packed stages
+        // RoundUp(columnNumRound, 256 bits)=32B of keep bits. Both are the
+        // smallest 32B-multiple MTE2 block transfer covering the tile lanes.
+        const uint32_t rowBytesNeeded =
+            packedTile ? (RoundUp(columnNumRound, 256U) / 8U) : RoundUp(columnNumRound, 32U);
+        const uint32_t copyBytes = AscendC::Std::min(rowBytesNeeded, availBytes);
         const uint32_t copyBlocks = copyBytes / 32U;
-        // Ring segments: at most 2 staged rows per 1 KiB slot, and the two
-        // 64B predicate slots plus the single shared 1 KiB fp16 cast buffer
-        // all assume a chunk of at most 2 rows. Narrow tiles would allow more
-        // rows per slot, but clamping to 2 keeps the consume batch bounded
-        // (narrow tiles are negligible shapes).
-        const uint32_t rowsPerChunk = AscendC::Std::min(AscendC::Std::max(1U, 1024U / copyBytes), 2U);
+        // M13 packed-only adaptive staging (shape/loop metadata only, zero host
+        // device reads): M12's 128B-pitch 12-row ring cuts V<->MTE2 handshakes
+        // 4x (8 -> 2 per 16-row loop) and wins on short-Q, core-under-subscribed
+        // workloads, but wide 64B-strided bursts contend with K/V page streaming
+        // once 8+ tasks run concurrently or Q blocks are tall. Select the wide
+        // ring only for copyBytes<=64, qSBlockSize<=32, and totalTaskNum<=4;
+        // all other packed tiles keep M11's 64B-pitch 2-row 1 KiB-slot ring.
+        const bool widePackedStage = packedTile && (copyBytes <= 64U) && (qSBlockSize <= 32U) && (totalTaskNum <= 4U);
+        // Ring segments: int8 keeps its original 1 KiB slots and at most 2
+        // staged rows per chunk (shared 1 KiB fp16 cast + 64B predicate slots).
+        // Packed wide mode spans all 4.5 KiB of the keep scratch as three
+        // 1.5 KiB slots (the int8-only fp16 cast and predicate slots are unused
+        // when packedTile is true); narrow packed mode uses the three 1 KiB
+        // slots with contiguous copyBytes pitch. MAX_KV_STACK_LEN=512 bounds
+        // columnNumRound so copyBytes<=1024 always fits a slot.
+        const uint32_t stagePitch = widePackedStage ? RoundUp(copyBytes, 128U) : copyBytes;
+        const uint32_t dstStrideBlocks = (stagePitch - copyBytes) / 32U;
+        const uint32_t* stageSlotHalves = widePackedStage ? TREE_PACKED_STAGE_RING_HALVES : TREE_STAGE_RING_HALVES;
+        const uint32_t rowsPerChunk = widePackedStage
+                                          ? AscendC::Std::min(AscendC::Std::max(1U, 1536U / stagePitch), 16U)
+                                          : AscendC::Std::min(AscendC::Std::max(1U, 1024U / copyBytes), 2U);
         // One vector compare covers 256B (128 fp16 lanes) per repeat; a whole
         // row is CeilDiv(columnNumRound, 128) repeats of one Compares call
         // with DEFAULT repeat strides, and the Select reads the packed bits
@@ -413,17 +461,29 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         uint32_t ringConsume = 0;
         AscendC::SetCmpMask(treeSelectUbTensor);
         AscendC::PipeBarrier<PIPE_V>();
+        if (packedTile) {
+            // The packed path only issues the low-level 4-arg Select below,
+            // which never mutates the vector mask mode: arm the fp32 counter
+            // mask once per tile instead of once per chunk.
+            AscendC::SetMaskCount();
+            AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(columnNumRound);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         // Fill the ring: chunk j stages into slot j%DEPTH, so up to DEPTH-1
         // later chunk copies stay in flight while the vector core converts
         // and applies chunk j. The per-chunk MTE2 round trip hides behind the
         // convert/apply vector work of the preceding chunks instead of
         // stalling the core between DataCopy and Compares.
-        TreeMaskStageChunk(gMask, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
-                           maskTokenBase, maskColBase, maskRowStride, copyBytes, copyBlocks);
-        TreeMaskStageChunk(gMask, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
-                           maskTokenBase, maskColBase, maskRowStride, copyBytes, copyBlocks);
-        TreeMaskStageChunk(gMask, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
-                           maskTokenBase, maskColBase, maskRowStride, copyBytes, copyBlocks);
+        AscendC::GlobalTensor<uint8_t>& stageGM = packedTile ? gMaskPacked : gMask;
+        TreeMaskStageChunk(stageGM, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
+                           maskTokenBase, stageColBase, stageRowStride, copyBytes, copyBlocks, dstStrideBlocks,
+                           stageSlotHalves);
+        TreeMaskStageChunk(stageGM, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
+                           maskTokenBase, stageColBase, stageRowStride, copyBytes, copyBlocks, dstStrideBlocks,
+                           stageSlotHalves);
+        TreeMaskStageChunk(stageGM, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
+                           maskTokenBase, stageColBase, stageRowStride, copyBytes, copyBlocks, dstStrideBlocks,
+                           stageSlotHalves);
         while (rConsume < rowNumCurLoop) {
             const uint32_t chunkRows = AscendC::Std::min(AscendC::Std::min(rowsPerChunk, rowNumCurLoop - rConsume),
                                                          qSBlockSize - tokenConsume);
@@ -432,50 +492,66 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
             // most one is ever outstanding per ID).
             const uint32_t eventId = TREE_STAGE_RING_EVENT[ringConsume];
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventId);
-            const auto staging = treeMaskUbTensor8[TREE_STAGE_RING_HALVES[ringConsume] * 2U];
+            const auto staging = treeMaskUbTensor8[stageSlotHalves[ringConsume] * 2U];
 
-            // vsel reads the sel operand as LSB-first packed BITS (one per S
-            // column), not one byte per lane. B3 stages the user's RAW int8
-            // mask (0 = visible, 1 = blocked) and converts each row to fp16 in
-            // the shared 1 KiB cast buffer with ONE UB-local Cast (the armed
-            // counter mask / explicit count caps the work at columnNumRound
-            // lanes), then builds the packed predicate row with ONE
-            // multi-repeat scalar compare under the counter mask (half EQ
-            // 0.0: bit=1 where the raw byte was 0 = visible; dav_2201 has no
-            // native int8/uint8 scalar compare -- CheckVcmpvsDtype restricts
-            // Compares to half/float (+int32 EQ) -- so the half cast stays,
-            // and this remains exactly the Cast+CompareScalar+Select triple
-            // CANN's own SelectWithBytesMask lowers to). The cast buffer is
-            // rewritten per row: the row's Compares reads complete before the
-            // next Cast issues (same V pipe, program order). Bits past
-            // columnNumRound are never read by the Select below.
-            AscendC::SetMaskCount();
-            AscendC::SetVectorMask<half, AscendC::MaskMode::COUNTER>(columnNumRound);
-            for (uint32_t i = 0; i < chunkRows; ++i) {
-                AscendC::Cast<half, uint8_t>(treeCastUbTensor, staging[i * copyBytes], AscendC::RoundMode::CAST_NONE,
-                                             columnNumRound);
-                AscendC::Compares<half, uint8_t, false>(treeBitsUbTensor[i * TREE_BITS_SLOT_STRIDE], treeCastUbTensor,
-                                                        static_cast<half>(0), AscendC::CMPMODE::EQ,
-                                                        AscendC::MASK_PLACEHOLDER, static_cast<uint8_t>(compareRepeats),
-                                                        AscendC::UnaryRepeatParams{});
-            }
-            AscendC::PipeBarrier<PIPE_V>();
+            if (packedTile) {
+                // The staged bytes are already LSB-first keep bits (1=keep):
+                // the Select/cmp-mask primitive consumes them exactly as it
+                // consumes the predicate slots the int8 path builds below.
+                // Each staged row starts at a 128B-aligned stagePitch (<=
+                // copyBytes rounded up) and the vsel row read is
+                // CeilDiv(columnNumRound,128)*16B <= copyBytes, so rows never
+                // overlap in the 1.5 KiB slot.
+                for (uint32_t i = 0; i < chunkRows; ++i) {
+                    const uint32_t offset = sUbOffset + (rConsume + i) * columnNumRound;
+                    AscendC::Select(lsUbTensor[offset], staging[i * stagePitch], lsUbTensor[offset],
+                                    static_cast<uint8_t>(1), AscendC::BinaryRepeatParams{});
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+            } else {
+                // vsel reads the sel operand as LSB-first packed BITS (one per S
+                // column), not one byte per lane. B3 stages the user's RAW int8
+                // mask (0 = visible, 1 = blocked) and converts each row to fp16 in
+                // the shared 1 KiB cast buffer with ONE UB-local Cast (the armed
+                // counter mask / explicit count caps the work at columnNumRound
+                // lanes), then builds the packed predicate row with ONE
+                // multi-repeat scalar compare under the counter mask (half EQ
+                // 0.0: bit=1 where the raw byte was 0 = visible; dav_2201 has no
+                // native int8/uint8 scalar compare -- CheckVcmpvsDtype restricts
+                // Compares to half/float (+int32 EQ) -- so the half cast stays,
+                // and this remains exactly the Cast+CompareScalar+Select triple
+                // CANN's own SelectWithBytesMask lowers to). The cast buffer is
+                // rewritten per row: the row's Compares reads complete before the
+                // next Cast issues (same V pipe, program order). Bits past
+                // columnNumRound are never read by the Select below.
+                AscendC::SetMaskCount();
+                AscendC::SetVectorMask<half, AscendC::MaskMode::COUNTER>(columnNumRound);
+                for (uint32_t i = 0; i < chunkRows; ++i) {
+                    AscendC::Cast<half, uint8_t>(treeCastUbTensor, staging[i * copyBytes],
+                                                 AscendC::RoundMode::CAST_NONE, columnNumRound);
+                    AscendC::Compares<half, uint8_t, false>(
+                        treeBitsUbTensor[i * TREE_BITS_SLOT_STRIDE], treeCastUbTensor, static_cast<half>(0),
+                        AscendC::CMPMODE::EQ, AscendC::MASK_PLACEHOLDER, static_cast<uint8_t>(compareRepeats),
+                        AscendC::UnaryRepeatParams{});
+                }
+                AscendC::PipeBarrier<PIPE_V>();
 
-            // Predicate rows are 64B slots like the SWA keep rows, not a flat
-            // rows*W bitstream. Count mode handles W's partial repeat without
-            // touching the next row. The low-level overload emits vsel without
-            // scalar setup or mask resets.
-            AscendC::SetMaskCount();
-            AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(columnNumRound);
-            for (uint32_t i = 0; i < chunkRows; ++i) {
-                const uint32_t offset = sUbOffset + rConsume * columnNumRound + i * columnNumRound;
-                AscendC::Select(lsUbTensor[offset], treeBitsUbTensor[i * TREE_BITS_SLOT_STRIDE], lsUbTensor[offset],
-                                static_cast<uint8_t>(1), AscendC::BinaryRepeatParams{});
+                // Predicate rows are 64B slots like the SWA keep rows, not a flat
+                // rows*W bitstream. Count mode handles W's partial repeat without
+                // touching the next row. The low-level overload emits vsel without
+                // scalar setup or mask resets.
+                AscendC::SetMaskCount();
+                AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(columnNumRound);
+                for (uint32_t i = 0; i < chunkRows; ++i) {
+                    const uint32_t offset = sUbOffset + rConsume * columnNumRound + i * columnNumRound;
+                    AscendC::Select(lsUbTensor[offset], treeBitsUbTensor[i * TREE_BITS_SLOT_STRIDE], lsUbTensor[offset],
+                                    static_cast<uint8_t>(1), AscendC::BinaryRepeatParams{});
+                }
             }
             // Release the ring slot back to MTE2 (its own V_MTE2 token) and
             // immediately refill it with the next chunk while the remaining
             // slots keep the pipeline full. Program order already guarantees
-            // this chunk's Compares reads of the slot finished; the token is
+            // this chunk's Compares/Select reads of the slot finished; the token is
             // spent inside TreeMaskStageChunk before the overwriting
             // DataCopy.
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventId);
@@ -486,8 +562,9 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                 tokenConsume = 0;
             }
             ringConsume = (ringConsume + 1U) % TREE_STAGE_RING_DEPTH;
-            TreeMaskStageChunk(gMask, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
-                               maskTokenBase, maskColBase, maskRowStride, copyBytes, copyBlocks);
+            TreeMaskStageChunk(stageGM, rIssue, tokenIssue, ringIssue, rowNumCurLoop, rowsPerChunk, qSBlockSize,
+                               maskTokenBase, stageColBase, stageRowStride, copyBytes, copyBlocks, dstStrideBlocks,
+                               stageSlotHalves);
         }
         // Mask-mode restore is loop-invariant: hoisted out of the chunk loop
         // (each chunk re-arms its own counter mask, so norm mode is only
@@ -993,7 +1070,14 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     }
 
     // MASK_TREE: custom raw-int8 tree mask (1=blocked) applied between ScaleS/Softcap and
-    // the row max/exp, exactly like the causal arithmetic-mask overload.
+    // the row max/exp, exactly like the causal arithmetic-mask overload. M11
+    // optional packed fast path: when usePackedMask is set and this tile's bit
+    // offset is byte-aligned, gMaskPacked supplies LSB-first keep BITS (1=keep,
+    // 0=blocked -- the inverse polarity of the int8 mask) whose staged bytes
+    // ARE the Select predicate; the uint8->half Cast and the EQ-0 Compares are
+    // skipped. A misaligned tile (impossible with the current geometry, where
+    // append-KV is rejected and tile origins are kvStackLen multiples) falls
+    // back to the int8 gMask path.
     __aicore__ inline void operator()(AscendC::GlobalTensor<ElementOutput> gOutput,
                                       AscendC::GlobalTensor<ElementInput> gInput, const LayoutOutput& layoutOutput,
                                       const LayoutInput& layoutInput, GemmCoord actualBlockShape,
@@ -1001,7 +1085,8 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                                       uint32_t curStackTileMod, uint32_t taskStateSlot, Arch::CrossCoreFlag qkReady,
                                       uint32_t& softmaxPingPongFlag, AscendC::GlobalTensor<uint8_t> gMask,
                                       uint64_t maskTokenBase, uint32_t maskColBase, uint64_t maskRowStride,
-                                      bool isSplitKV)
+                                      AscendC::GlobalTensor<uint8_t> gMaskPacked, uint64_t packedMaskRowStride,
+                                      bool usePackedMask, uint32_t totalTaskNum, bool isSplitKV)
     {
         uint32_t rowNum = actualBlockShape.m();
         uint32_t columnNum = actualBlockShape.n();
@@ -1052,7 +1137,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                 }
                 ApplyTreeMask(gMask, pingpongFlag * MAX_UB_S_ELEM_NUM, rowNumCurLoop, columnNum, columnNumRound,
                               rowOffsetThisSubBlock + rowOffsetCurLoop, qSBlockSize, maskTokenBase, maskColBase,
-                              maskRowStride);
+                              maskRowStride, gMaskPacked, packedMaskRowStride, usePackedMask, totalTaskNum);
                 uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
                 int64_t offsetOutput = layoutOutput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
                 auto gOutputCurLoop = gOutput[offsetOutput];
