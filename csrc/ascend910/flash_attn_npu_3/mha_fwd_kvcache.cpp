@@ -190,6 +190,19 @@ class FAInferKernel {
             // only this template specialization applies the mask.
             gTreeMask.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.mask));
             treeMaskStride = params.tiling.maskRowStride;
+            // M11 optional packed fast path: uint8 LSB-first keep BITS
+            // [total_q, maskPackedRowStride bytes], 1=keep / 0=blocked (the
+            // inverse polarity of the int8 mask, hence the distinct name). When
+            // the per-tile bit offset is byte-aligned the staged bytes feed the
+            // Select directly (no uint8->half Cast, no EQ-0 Compares); the
+            // int8 `mask` remains the fallback for misaligned tiles (the host
+            // rejects append-KV on this path, so kvStackLen-multiple tile
+            // origins always satisfy the alignment).
+            usePackedMask = params.maskPacked != nullptr;
+            if (usePackedMask) {
+                gTreeMaskPacked.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.maskPacked));
+                treeMaskPackedStride = params.tiling.maskPackedRowStride;
+            }
         }
         scaleValue = params.tiling.scaleValue;
         softcapValue = params.tiling.softcapValue;
@@ -1271,12 +1284,14 @@ class FAInferKernel {
                                               softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
                                               desc.taskStateSlot, qkReady, softmaxPingPongFlag, gTreeMask,
                                               treeMaskTokenBase, kvSStartIdx * sizeof(uint8_t), treeMaskStride,
+                                              gTreeMaskPacked, treeMaskPackedStride, usePackedMask, totalTaskNum,
                                               isSplitKV);
                     } else {
-                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
-                                              softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
-                                              desc.taskStateSlot, qkReady, softmaxPingPongFlag, gTreeMask,
-                                              treeMaskTokenBase, kvSStartIdx * sizeof(uint8_t), treeMaskStride, false);
+                        epilogueOnlineSoftmax(
+                            gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK, softmaxTaskPlan,
+                            desc.firstStack, qSBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
+                            softmaxPingPongFlag, gTreeMask, treeMaskTokenBase, kvSStartIdx * sizeof(uint8_t),
+                            treeMaskStride, gTreeMaskPacked, treeMaskPackedStride, usePackedMask, totalTaskNum, false);
                     }
                 } else {
                     if constexpr (FLASH_DECODE_FLAG) {
@@ -1416,6 +1431,11 @@ class FAInferKernel {
     // MASK_TREE: custom int8 device mask tensor and its (32B-aligned) row stride.
     AscendC::GlobalTensor<uint8_t> gTreeMask;
     uint64_t treeMaskStride = 0;
+    // MASK_TREE packed fast path (M11): keep-bits device tensor, (32B-aligned)
+    // byte row stride, and the enable flag (params.maskPacked != nullptr).
+    AscendC::GlobalTensor<uint8_t> gTreeMaskPacked;
+    uint64_t treeMaskPackedStride = 0;
+    bool usePackedMask = false;
     // Append-KV: per-batch new length (0 = disabled) and cache capacity.
     uint32_t kvNewSeqlen;
     uint32_t kvCacheSeqlen;
@@ -1468,7 +1488,7 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
                                    GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen,
                                    GM_ADDR actualKvseqlen, GM_ADDR workspace, FAInferTilingParams tiling, GM_ADDR kNew,
                                    GM_ADDR vNew, GM_ADDR seqUsedQ = nullptr, GM_ADDR seqUsedKv = nullptr,
-                                   int64_t kvSeqlenAllocated = 0, GM_ADDR qv = nullptr)
+                                   int64_t kvSeqlenAllocated = 0, GM_ADDR qv = nullptr, GM_ADDR maskPacked = nullptr)
 {
     AscendC::SetSyncBaseAddr(fftsAddr);
 
@@ -1523,8 +1543,9 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
 
     using SplitInfoType = splitNode[25];
     using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
-    FAIKernelParams params{q,         k,      v,    mask, blockTables, actualQseqlen, actualKvseqlen,    o, lse,
-                           workspace, tiling, kNew, vNew, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
+    FAIKernelParams params{q,   k,         v,      mask, blockTables, actualQseqlen, actualKvseqlen, o,
+                           lse, workspace, tiling, kNew, vNew,        seqUsedQ,      seqUsedKv,      kvSeqlenAllocated,
+                           qv,  maskPacked};
     // Select the specialization from device metadata.
     if constexpr (PagedCacheFlag) {
         if (reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr)->flashDecodeFlag != 0U) {

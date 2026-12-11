@@ -24,7 +24,7 @@
                        SOFTCAP><<<launchBlockDim, nullptr, aclStream>>>(                                               \
         fftsAddr, qDevice, kDevice, vDevice, maskDevice, blockTableDevice, oDevice, softmaxLseDevice, qSeqDevice,      \
         kvSeqDevice, workspaceDevice, tiling, kNewDevice, vNewDevice, sequsedQDevice, sequsedKVDevice,                 \
-        kvSeqlenAllocated, qvDevice)
+        kvSeqlenAllocated, qvDevice, maskPackedDevice)
 
 // BOOL_SWITCH-style helper (idea from static_switch.h in flash-attention): each
 // branch fixes the runtime bool as a named constexpr flag, so the dispatch
@@ -109,13 +109,17 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
     uint8_t* sequsedKVDevice = a.sequsedKVDevice;
     const int64_t kvSeqlenAllocated = a.kv_seqlen_allocated;
     uint8_t* qvDevice = a.qvDevice;
+    uint8_t* maskPackedDevice = a.maskPackedDevice;
     if (a.mlaDecodeGemv) {
         SplitFuse::MlaDecodeGemv<DType, LAYOUT><<<launchBlockDim, nullptr, aclStream>>>(
             fftsAddr, qDevice, kDevice, vDevice, oDevice, softmaxLseDevice, qSeqDevice, kvSeqDevice, sequsedKVDevice,
             workspaceDevice, tiling, qvDevice, kvSeqlenAllocated);
         return;
     }
-    const bool has_tree_mask = a.hasTreeMask && (a.maskDevice != nullptr);
+    // MASK_TREE is selected when either mask representation is present: the
+    // packed fast path (M11) is an optional kernel-branch alternative inside
+    // the SAME MASK_TREE specialization, never a new template instantiation.
+    const bool has_tree_mask = a.hasTreeMask && (a.maskDevice != nullptr || a.maskPackedDevice != nullptr);
     FWD_BOOL_SWITCH(paged_KV, IsPaged, {
         FWD_MASK_SWITCH(is_local, is_causal, has_tree_mask, MaskType, {
             FWD_BOOL_SWITCH(has_softcap, HasSoftcap, { FWD_LAUNCH(DType, IsPaged, MaskType, LAYOUT, HasSoftcap); });

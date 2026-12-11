@@ -399,6 +399,14 @@ struct FAInferTilingParams {
     // device mask. Guaranteed 32B-aligned (the host pads the mask width when
     // needed) so the epilogue can use aligned 32B MTE2 block copies. 0 = unused.
     uint64_t maskRowStride;
+    // MASK_TREE only, optional packed fast path: row stride in BYTES of the
+    // uint8 LSB-first packed-keep mask [total_q, ceil(max_seqlen_k/8)] (1 bit
+    // per S column, 1=keep, 0=blocked; host pads the byte width to a 32B
+    // multiple with 0=blocked). Only consulted when the kernel's maskPacked
+    // pointer is non-null; per-tile bit offsets must be byte-aligned
+    // (guaranteed: append-KV is rejected on the MASK_TREE path, so every tile
+    // starts at a kvStackLen multiple). 0 = packed path not provided.
+    uint64_t maskPackedRowStride;
 };
 
 #endif
