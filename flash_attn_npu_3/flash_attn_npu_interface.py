@@ -8,6 +8,7 @@ import torch
 # isort: off
 # We need to import the kernels after importing torch
 from . import flash_attn_npu_3  # Registers operators with PyTorch
+from .custom_mask import _FA3_CUSTOM_MASK
 
 # isort: on
 
@@ -1567,8 +1568,6 @@ def flash_attn_with_kvcache(
     pack_gqa=None,  # Can be tuned for speed
     sm_margin=0,  # Can be tuned if some SMs are used for communication
     return_softmax_lse=False,
-    attn_mask=None,
-    attn_mask_packed_keep=None,
 ):
     """
     If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
@@ -1675,6 +1674,21 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
+    custom_mask = _FA3_CUSTOM_MASK.get()
+    attn_mask = None
+    attn_mask_packed_keep = None
+    if custom_mask is not None:
+        if not isinstance(custom_mask, torch.Tensor):
+            raise TypeError("fa3_custom_mask expects a torch.Tensor")
+        if custom_mask.dtype == torch.int8:
+            attn_mask = custom_mask
+        elif custom_mask.dtype == torch.uint8:
+            attn_mask_packed_keep = custom_mask
+        else:
+            raise TypeError(
+                "fa3_custom_mask expects an int8 blocked mask or uint8 packed keep-bits"
+            )
+
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
     if attn_mask is not None and cu_seqlens_q is None:
