@@ -662,6 +662,160 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         AscendC::PipeBarrier<PIPE_V>();
     }
 
+    // Custom tree mask path (fa3_custom_mask): int8 blocked (1=blocked) or
+    // uint8 packed keep-bits (LSB-first, 1=keep). Row 0 of this task starts at
+    // global packed query token maskTokenBase. GM reads are clamped to the
+    // host-padded mask row stride so arbitrary user widths never over-read GM.
+    template <class TensorP>
+    __aicore__ inline void
+    operator()(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
+               uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
+               Arch::CrossCoreFlag softmaxReadyFlag, uint32_t qSBlockSize, uint32_t kvSStartIdx,
+               uint32_t kvSEndIdx, uint64_t maskTokenBase, __gm__ uint8_t* treeMaskGm,
+               __gm__ uint8_t* packedMaskGm, uint64_t treeMaskRowStride, uint64_t packedMaskRowStride)
+    {
+        uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+        uint32_t subBlockNum = AscendC::GetSubBlockNum();
+        uint32_t totalRows = actualBlockShape.m();
+        uint32_t splitRows = (totalRows + 8U - 1U) / 8U * 8U / subBlockNum;
+        uint32_t firstSubBlockRows = splitRows < totalRows ? splitRows : totalRows;
+        uint32_t rowStart = subBlockIdx == 0U ? 0U : firstSubBlockRows;
+        uint32_t m = subBlockIdx == 0U ? firstSubBlockRows : (totalRows > splitRows ? totalRows - splitRows : 0U);
+        if (m == 0) {
+            WaitCrossCoreSync<4, PIPE_V>(qkReadyFlag);
+            SetCrossCoreSync<4, PIPE_V>(qkReadyFlag);
+            WaitCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
+            SetCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
+            return;
+        }
+        uint32_t n = actualBlockShape.n();
+        uint16_t mRound = RoundUp(m, C0_NUM_PER_FRACTAL);
+        uint16_t nRound = RoundUp(n, ELE_NUM_PER_C0);
+        uint32_t blockStride = mRound + 1;
+        constexpr int16_t vlSize = static_cast<int16_t>(AscendC::GetVecLen() / sizeof(ElementInput));
+        int16_t nLoops = AscendC::CeilDivision(n, vlSize) - 1;
+        uint32_t tailN = (n - 1) % vlSize + 1;
+        int16_t mLoops = AscendC::CeilDivision(m, vlSize) - 1;
+        uint32_t tailM = (m - 1) % vlSize + 1;
+        uint32_t nPadding = (tailN + BLOCK_SIZE_IN_BYTE - 1) / BLOCK_SIZE_IN_BYTE * BLOCK_SIZE_IN_BYTE;
+
+        const bool usePacked = packedMaskGm != nullptr;
+        const uint32_t rowStride =
+            usePacked ? static_cast<uint32_t>(packedMaskRowStride) : static_cast<uint32_t>(treeMaskRowStride);
+        const uint32_t colOffset = usePacked ? (kvSStartIdx / 8U) : kvSStartIdx;
+        // Packed GM reads are aligned down to 32B (host pads packed rows to 32B)
+        // into row+64; a scalar pass then extracts the 16B tile mask into
+        // 32B-aligned predicates at row+0 (keys 0..63) and row+32 (keys 64..127).
+        const uint32_t alignedColOffset = usePacked ? (colOffset & ~31U) : colOffset;
+        const uint32_t packedWordShift = usePacked ? ((colOffset & 31U) / 8U) : 0U;
+        const uint32_t tileRowBytes = usePacked ? 32U : 128U;
+        const bool tileInBounds =
+            alignedColOffset < rowStride && (rowStride - alignedColOffset) >= tileRowBytes;
+
+        __ubuf__ ElementOutput* pAddr = (__ubuf__ ElementOutput*)lpUbTensor[ubSBufId * MAX_UB_P_ELEM_NUM].GetPhyAddr();
+        __ubuf__ ElementInput* sAddr = (__ubuf__ ElementInput*)lsUbTensor[ubSBufId * MAX_UB_S_ELEM_NUM].GetPhyAddr();
+        __ubuf__ float* lastMaxAddr = (__ubuf__ float*)GmAddr();
+        __ubuf__ float* lastMaxStartAddr = (__ubuf__ float*)GmAddr();
+        __ubuf__ float* lastSumAddr = (__ubuf__ float*)GlAddr();
+        __ubuf__ ElementInput* nowMaxAddr = (__ubuf__ ElementInput*)LmAddr();
+        __ubuf__ ElementInput* nowMaxStartAddr = (__ubuf__ ElementInput*)LmAddr();
+        __ubuf__ ElementInput* nowSumAddr = (__ubuf__ ElementInput*)llUbTensor.GetPhyAddr();
+        __ubuf__ float* expMaxUbAddr = (__ubuf__ float*)dmUbTensor[l1PBufId * DM_UB_GLOBAL_ELEM_NUM].GetPhyAddr();
+        __ubuf__ ElementMask* maskUbAddr = (__ubuf__ ElementMask*)maskUbTensor.GetPhyAddr();
+
+        AscendC::GlobalTensor<uint8_t> gMask;
+        gMask.SetGlobalBuffer(usePacked ? packedMaskGm : treeMaskGm);
+
+        CopyGmToUbMask copyGmToUbMask;
+        auto ubMaskLayoutTla = tla::MakeLayout<ElementMask, LayoutMask>(m, 128U);
+        auto ubMaskTensorTla = tla::MakeTensor(maskUbTensor, ubMaskLayoutTla, Arch::PositionUB{});
+        auto gmMaskLayoutTla = tla::MakeLayout<ElementMask, LayoutMask>(maskTokenBase + rowStart + m, rowStride);
+        auto gmMaskTensorTla = tla::MakeTensor(gMask, gmMaskLayoutTla, Arch::PositionGM{});
+
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(4);
+        uint32_t groupRow = rowStart;
+        uint32_t ubRowOffset = 0U;
+        uint32_t remainingRows = m;
+        while (remainingRows > 0U) {
+            // S-tile rows are (head, token) packed with period qSBlockSize; map
+            // each head segment back to the query token's mask row via localS.
+            uint32_t localS = groupRow % qSBlockSize;
+            uint32_t rowsThisHead = qSBlockSize - localS;
+            rowsThisHead = rowsThisHead < remainingRows ? rowsThisHead : remainingRows;
+            if (tileInBounds) {
+                auto gmMaskTile = GetTile(gmMaskTensorTla, tla::MakeCoord(maskTokenBase + localS, alignedColOffset),
+                                          tla::MakeShape(rowsThisHead, tileRowBytes));
+                auto ubMaskTile = GetTile(ubMaskTensorTla, tla::MakeCoord(ubRowOffset, usePacked ? 64 : 0),
+                                          tla::MakeShape(rowsThisHead, tileRowBytes));
+                copyGmToUbMask(ubMaskTile, gmMaskTile);
+            } else {
+                // Defensive fallback for unaligned legacy strides: fill blocked.
+                AscendC::Duplicate(maskUbTensor[ubRowOffset * 128U], static_cast<uint8_t>(usePacked ? 0U : 1U),
+                                   rowsThisHead * 128U);
+            }
+            groupRow += rowsThisHead;
+            ubRowOffset += rowsThisHead;
+            remainingRows -= rowsThisHead;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4);
+
+        // wait QK Fixpipe finsh
+        WaitCrossCoreSync<4, PIPE_V>(qkReadyFlag);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(4);
+        if (!usePacked) {
+            // Normalize the 128B int8 blocked row (1=blocked, 0=keep) into two
+            // 32B-aligned packed keep-bit predicates (row+0 and row+32).
+            ConvertTreeMaskToPackedKeep(maskUbAddr, m);
+            AscendC::PipeBarrier<PIPE_V>();
+        } else {
+            // Extract the 16B packed keep-bit tile from the 32B-aligned window at
+            // row+64 + packedWordShift*8 into 32B-aligned predicates at row+0/32
+            // using vector unaligned loads, overlapping with the previous MTE3.
+            ExtractPackedTreeMaskToPredicates(maskUbAddr, m, 64U + packedWordShift * 8U);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
+        if (isFirstKvSTile) {
+            if (n > 64) {
+                ComputeScaleAndMaxMask<ElementInput, ElementOutput, false, true>(
+                    sAddr, lastMaxAddr, lastMaxStartAddr, lastMaxStartAddr, pAddr, lastSumAddr, maskUbAddr, m, nLoops,
+                    tailN, nPadding, scaleValue, softcapValue, 128, blockStride, nRound);
+            } else {
+                ComputeScaleAndMaxMask64<ElementInput, ElementOutput, false, true>(
+                    sAddr, lastMaxAddr, lastMaxStartAddr, lastMaxStartAddr, pAddr, lastSumAddr, maskUbAddr, m, nLoops,
+                    tailN, nPadding, scaleValue, softcapValue, 128, blockStride, nRound);
+            }
+        } else {
+            if (n > 64) {
+                ComputeScaleAndMaxMask<ElementInput, ElementOutput, true, true>(
+                    sAddr, nowMaxAddr, nowMaxStartAddr, lastMaxStartAddr, pAddr, nowSumAddr, maskUbAddr, m, nLoops,
+                    tailN, nPadding, scaleValue, softcapValue, 128, blockStride, nRound);
+            } else {
+                ComputeScaleAndMaxMask64<ElementInput, ElementOutput, true, true>(
+                    sAddr, nowMaxAddr, nowMaxStartAddr, lastMaxStartAddr, pAddr, nowSumAddr, maskUbAddr, m, nLoops,
+                    tailN, nPadding, scaleValue, softcapValue, 128, blockStride, nRound);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ubSBufId);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(4);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ubSBufId);
+        SetCrossCoreSync<4, PIPE_V>(qkReadyFlag);
+
+        auto ubPLayoutTla = tla::MakeLayout<ElementOutput, LayoutOutput>(mRound, nRound);
+        auto ubPTensorTla = tla::MakeTensor(lpUbTensor[ubSBufId * MAX_UB_P_ELEM_NUM], ubPLayoutTla, Arch::PositionUB{});
+        auto ubPTensorTlaTile = GetTile(ubPTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(m, n));
+        auto l1PTensorTlaTile = GetTile(l1PTensorTla, tla::MakeCoord(rowStart, 0), tla::MakeShape(m, n));
+        WaitCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
+
+        CopyPUbToPL1(l1PTensorTlaTile, ubPTensorTlaTile, m);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
+        SetCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
+        if (!isFirstKvSTile) {
+            UpdateExpSumAndExpMax<ElementInput>(lastSumAddr, expMaxUbAddr, lastMaxAddr, nowSumAddr, nowMaxAddr, mLoops,
+                                                tailM);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
     // SWA Pre/Next mask path. Trailing swaPathTag keeps arity distinct from causal mask overload.
     template <class TensorP, class TensorMask>
     __aicore__ inline void
@@ -1441,7 +1595,58 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                                                                                   expSumUreg, 0);
     }
 
-    template <typename ElementS, typename ElementP, bool isUpdate>
+    // Convert one 128B int8 blocked mask row (1=blocked, 0=keep) into two
+    // 32B-aligned LSB-first packed keep-bit predicates inside its 128B UB slot:
+    // keys 0..63 at row+0 and keys 64..127 at row+32 (1=keep, 0=blocked).
+    // Keeping both halves 32B-aligned satisfies dav_3510 plds alignment rules.
+    __simd_vf__ static inline void
+    ConvertTreeMaskToPackedKeep(__ubuf__ ElementMask* maskUb, uint16_t m)
+    {
+        using namespace AscendC::MicroAPI;
+        RegTensor<uint8_t> rawMask;
+        RegTensor<uint8_t> rawMaskHi;
+        MaskReg pregAll = CreateMask<uint8_t, MaskPattern::ALL>();
+        MaskReg pregKeep;
+        MaskReg pregKeepHi;
+        for (uint16_t i = 0; i < m; ++i) {
+            __ubuf__ uint8_t* row = reinterpret_cast<__ubuf__ uint8_t*>(maskUb + i * 128);
+            LoadAlign(rawMaskHi, row + 64);
+            Compares<uint8_t, AscendC::CMPMODE::EQ>(pregKeepHi, rawMaskHi, static_cast<uint8_t>(0), pregAll);
+            StoreAlign<uint8_t, MaskDist::DIST_NORM>(row + 32, pregKeepHi);
+            LoadAlign(rawMask, row);
+            Compares<uint8_t, AscendC::CMPMODE::EQ>(pregKeep, rawMask, static_cast<uint8_t>(0), pregAll);
+            StoreAlign<uint8_t, MaskDist::DIST_NORM>(row, pregKeep);
+        }
+    }
+
+    // Extract the 16B packed keep-bit tile from the 32B-aligned staging window
+    // at row+64 + (packedWordShift*8) into 32B-aligned predicates at row+0 and
+    // row+32 using unaligned vector loads and predicated 8B stores, replacing
+    // the scalar 64-bit UB load/store loop and MTE2_S / S_V barriers.
+    __simd_vf__ static inline void
+    ExtractPackedTreeMaskToPredicates(__ubuf__ ElementMask* maskUb, uint16_t m, uint32_t srcByteOffset)
+    {
+        using namespace AscendC::MicroAPI;
+        RegTensor<uint8_t> vLo;
+        RegTensor<uint8_t> vHi;
+        uint32_t predBytes = 8;
+        MaskReg preg8 = UpdateMask<uint8_t>(predBytes);
+        for (uint16_t i = 0; i < m; ++i) {
+            __ubuf__ uint8_t* row = reinterpret_cast<__ubuf__ uint8_t*>(maskUb + i * 128);
+            __ubuf__ uint8_t* src = row + srcByteOffset;
+            UnalignRegForLoad uregLo;
+            UnalignRegForLoad uregHi;
+            LoadUnAlignPre(uregLo, src);
+            LoadUnAlign(vLo, uregLo, src);
+            LoadUnAlignPre(uregHi, src + 8);
+            LoadUnAlign(vHi, uregHi, src + 8);
+            StoreAlign<uint8_t, StoreDist::DIST_NORM>(row, vLo, preg8);
+            StoreAlign<uint8_t, StoreDist::DIST_NORM>(row + 32, vHi, preg8);
+        }
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    }
+
+    template <typename ElementS, typename ElementP, bool isUpdate, bool IsPackedKeep = false>
     __simd_vf__ static inline void
     ComputeScaleAndMaxMask(__ubuf__ ElementS* srcUb, __ubuf__ ElementS* newMaxUb, __ubuf__ ElementS* newMaxUbStart,
                            __ubuf__ ElementS* LastMaxUbStart, __ubuf__ ElementP* expUb, __ubuf__ ElementS* expSumUb,
@@ -1516,20 +1721,30 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                 ApplySoftcap(srcVreg_unroll, softcapVreg, pregTailN, dSoftcap);
             }
             // mask
-            // 1. 数据下采样重复搬2次 load 256 个 uint8_t  vl
-            // 2. cast to uint16_t  128个完整mask   vl/2
-            // 3. interleave  uint16_t 将128个数切分成前一半和后一半
-            // 4. 分别 cast 成 64个元素的 fp32 mask 和 源数据对应
-            LoadAlign<ElementMask, LoadDist::DIST_US_B8>(maskVreg, maskUb + i * 128);
+            if constexpr (IsPackedKeep) {
+                // 1 keep-bit per KV token (LSB-first); 1 selects srcVreg, 0 selects MIN_VALUE.
+                // On dav_3510 a b32 mask uses 2 bits/lane: DIST_US + MaskUnPack expands 64 bits to 64 lanes.
+                LoadAlign<uint8_t, MaskDist::DIST_US>(pregCompare, maskUb + i * 128);
+                MaskUnPack(pregCompare, pregCompare);
+                LoadAlign<uint8_t, MaskDist::DIST_US>(pregCompare_unroll, maskUb + i * 128 + 32);
+                MaskUnPack(pregCompare_unroll, pregCompare_unroll);
+                Select(srcVreg_mask, srcVreg, minVreg, pregCompare);
+                Select(srcVreg_mask_unroll, srcVreg_unroll, minVreg, pregCompare_unroll);
+            } else {
+                // 1. DIST_UNPACK_B8 zero-extends 128 uint8_t mask bytes into 128 b16 lanes.
+                // 2. cast to half (128 lanes), interleave low/high 64 lanes for the two FP32 halves.
+                // 3. cast each 64-lane half to FP32 and compare == 0 (0 = keep, 1 = blocked).
+                LoadAlign<ElementMask, LoadDist::DIST_UNPACK_B8>(maskVreg, maskUb + i * 128);
 
-            Cast<half, ElementMask, castTraitZero>(maskVregb16, maskVreg, preg_all_b16);
-            Interleave(maskVregb16_new, maskVregb16_unroll_new, maskVregb16, maskVregb16);
-            Cast<float, half, castTraitZero>(maskVregb32, maskVregb16_new, pregFull);
-            Cast<float, half, castTraitZero>(maskVregb32_unroll, maskVregb16_unroll_new, pregFull);
-            Compares(pregCompare, maskVregb32, static_cast<float>(0), pregFull);
-            Compares(pregCompare_unroll, maskVregb32_unroll, static_cast<float>(0), pregFull);
-            Select(srcVreg_mask, srcVreg, minVreg, pregCompare);
-            Select(srcVreg_mask_unroll, srcVreg_unroll, minVreg, pregCompare_unroll);
+                Cast<half, ElementMask, castTraitZero>(maskVregb16, maskVreg, preg_all_b16);
+                Interleave(maskVregb16_new, maskVregb16_unroll_new, maskVregb16, maskVregb16);
+                Cast<float, half, castTraitZero>(maskVregb32, maskVregb16_new, pregFull);
+                Cast<float, half, castTraitZero>(maskVregb32_unroll, maskVregb16_unroll_new, pregFull);
+                Compares(pregCompare, maskVregb32, static_cast<float>(0), pregFull);
+                Compares(pregCompare_unroll, maskVregb32_unroll, static_cast<float>(0), pregFull);
+                Select(srcVreg_mask, srcVreg, minVreg, pregCompare);
+                Select(srcVreg_mask_unroll, srcVreg_unroll, minVreg, pregCompare_unroll);
+            }
 
             Select(srcVreg_unroll_new, srcVreg_mask_unroll, minVreg, pregTailN);
             StoreAlign<float, StoreDist::DIST_NORM_B32>(srcUb + i * S2BaseSize, srcVreg_mask, pregFull);
@@ -1823,7 +2038,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                                                                                   expSumUreg, 0);
     }
 
-    template <typename ElementS, typename ElementP, bool isUpdate>
+    template <typename ElementS, typename ElementP, bool isUpdate, bool IsPackedKeep = false>
     __simd_vf__ static inline void
     ComputeScaleAndMaxMask64(__ubuf__ ElementS* srcUb, __ubuf__ ElementS* newMaxUb, __ubuf__ ElementS* newMaxUbStart,
                              __ubuf__ ElementS* LastMaxUbStart, __ubuf__ ElementP* expUb, __ubuf__ ElementS* expSumUb,
@@ -1885,11 +2100,20 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             if constexpr (HAS_SOFTCAP_) {
                 ApplySoftcap(srcVreg, softcapVreg, pregTailN, dSoftcap);
             }
-            LoadAlign<ElementMask, LoadDist::DIST_UNPACK4_B8>(maskVreg, maskUb + i * 128);
-            Cast<half, ElementMask, castTraitZero>(maskVregb16, maskVreg, preg_all_b16);
-            Cast<float, half, castTraitZero>(maskVregb32, maskVregb16, pregFull);
-            Compares(pregCompare, maskVregb32, static_cast<float>(0), pregFull);
-            Select(srcVreg_mask, srcVreg, minVreg, pregCompare);
+            if constexpr (IsPackedKeep) {
+                // 1 keep-bit per KV token (LSB-first); 1 selects srcVreg, 0 selects MIN_VALUE.
+                // On dav_3510 a b32 mask uses 2 bits/lane: DIST_US + MaskUnPack expands 64 bits to 64 lanes.
+                LoadAlign<uint8_t, MaskDist::DIST_US>(pregCompare, maskUb + i * 128);
+                MaskUnPack(pregCompare, pregCompare);
+                Select(srcVreg_mask, srcVreg, minVreg, pregCompare);
+            } else {
+                // DIST_UNPACK_B8 zero-extends 64 uint8_t mask bytes into 128 b16 lanes; cast via half to FP32.
+                LoadAlign<ElementMask, LoadDist::DIST_UNPACK_B8>(maskVreg, maskUb + i * 128);
+                Cast<half, ElementMask, castTraitZero>(maskVregb16, maskVreg, preg_all_b16);
+                Cast<float, half, castTraitZero>(maskVregb32, maskVregb16, pregFull);
+                Compares(pregCompare, maskVregb32, static_cast<float>(0), pregFull);
+                Select(srcVreg_mask, srcVreg, minVreg, pregCompare);
+            }
             Select(srcVreg_unroll_new, srcVreg_mask, minVreg, pregTailN);
             StoreAlign<float, StoreDist::DIST_NORM_B32>(srcUb + i * S2BaseSize, srcVreg_unroll_new, pregFull);
             Reduce<AscendC::MicroAPI::ReduceType::MAX, float, float, AscendC::MicroAPI::MaskMergeMode::ZEROING>(

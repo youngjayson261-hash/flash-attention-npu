@@ -915,6 +915,16 @@ class FAIKernel950 {
                                                       qNBlockSize);
                             }
                         }
+                    } else if constexpr (maskCategory == MaskCategory::MASK_TREE) {
+                        const uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile_;
+                        const uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
+                        const uint64_t maskTokenBase = static_cast<uint64_t>(qBOffset / strideQ + qSOffset);
+                        epilogueOnlineSoftmax(
+                            l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                            qkReadyFlag, softmaxReadyFlag, qSBlockSize, kvSStartIdx, kvSEndIdx, maskTokenBase,
+                            reinterpret_cast<__gm__ uint8_t*>(params.treeMask),
+                            reinterpret_cast<__gm__ uint8_t*>(params.packedMask),
+                            params.treeMaskRowStride, params.packedMaskRowStride);
                     } else {
                         if constexpr (IsDN) {
                             epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
@@ -1255,7 +1265,9 @@ __schedmode__(1) CATLASS_GLOBAL
     void FAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                  GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR workspace,
                  GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
-                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage,
+                 GM_ADDR treeMask = nullptr, GM_ADDR packedMask = nullptr, uint64_t treeMaskRowStride = 0,
+                 uint64_t packedMaskRowStride = 0)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
@@ -1335,11 +1347,17 @@ __schedmode__(1) CATLASS_GLOBAL
                            maxNumBlocksPerBatch,
                            kvSeqlenAllocated,
                            storage};
+    params.treeMask = treeMask;
+    params.packedMask = packedMask;
+    params.treeMaskRowStride = treeMaskRowStride;
+    params.packedMaskRowStride = packedMaskRowStride;
     Kernel faInfer;
     // Cross-group tail fusion is a masked-only decomposition: the unmasked path
     // runs the DN variant, which has no KV segments. The AICPU metadata applies
-    // the same rule, so the batch/task mapping stays in sync.
-    if constexpr (maskCategory != MaskCategory::NO_MASK) {
+    // the same rule, so the batch/task mapping stays in sync. Custom tree masks
+    // (MASK_TREE) also reuse the NO_MASK schedule (maskType=0) so both the
+    // AICPU metadata and host tiling keep allowCrossGroup=false.
+    if constexpr (maskCategory != MaskCategory::NO_MASK && maskCategory != MaskCategory::MASK_TREE) {
         faInfer.template operator()<true>(params);
     } else {
         faInfer.template operator()<false>(params);
@@ -1352,7 +1370,9 @@ __schedmode__(1) CATLASS_GLOBAL
     void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                    GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                    GM_ADDR workspace, GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
-                   uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                   uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage,
+                   GM_ADDR treeMask = nullptr, GM_ADDR packedMask = nullptr, uint64_t treeMaskRowStride = 0,
+                   uint64_t packedMaskRowStride = 0)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;

@@ -77,6 +77,14 @@ struct FAIKernelParams {
     GM_ADDR kDescale = nullptr;
     GM_ADDR vDescale = nullptr;
 
+    // Custom mask (fa3_custom_mask): int8 blocked mask and/or uint8 packed
+    // keep-bits (LSB-first, 1=keep). Row strides are 32B-aligned host-padded
+    // byte widths. Only consumed when maskCategory == MaskCategory::MASK_TREE.
+    GM_ADDR treeMask = nullptr;
+    GM_ADDR packedMask = nullptr;
+    uint64_t treeMaskRowStride = 0;
+    uint64_t packedMaskRowStride = 0;
+
     // Methods
     __aicore__ inline FAIKernelParams() {}
 
@@ -114,6 +122,7 @@ enum class PageShape {
 enum class MaskCategory {
     NO_MASK = 0,
     MASK_CAUSAL = 1,
+    MASK_TREE = 3,
     MASK_SWA = 4,
 };
 
