@@ -758,35 +758,22 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             remainingRows -= rowsThisHead;
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4);
-        if (usePacked) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(4);
-        }
 
         // wait QK Fixpipe finsh
         WaitCrossCoreSync<4, PIPE_V>(qkReadyFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(4);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
         if (!usePacked) {
             // Normalize the 128B int8 blocked row (1=blocked, 0=keep) into two
             // 32B-aligned packed keep-bit predicates (row+0 and row+32).
             ConvertTreeMaskToPackedKeep(maskUbAddr, m);
             AscendC::PipeBarrier<PIPE_V>();
         } else {
-            // Wait for the MTE2 window copy before scalar UB extraction.
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(4);
             // Extract the 16B packed keep-bit tile from the 32B-aligned window at
-            // row+64 into 32B-aligned predicates at row+0 and row+32.
-            __ubuf__ uint64_t* packedRows = reinterpret_cast<__ubuf__ uint64_t*>(maskUbAddr);
-            const uint32_t srcWord = 8U + packedWordShift;
-            for (uint16_t r = 0; r < m; ++r) {
-                const uint64_t lo = packedRows[r * 16 + srcWord];
-                const uint64_t hi = packedRows[r * 16 + srcWord + 1U];
-                packedRows[r * 16] = lo;
-                packedRows[r * 16 + 4U] = hi;
-            }
-            AscendC::SetFlag<AscendC::HardEvent::S_V>(4);
-            AscendC::WaitFlag<AscendC::HardEvent::S_V>(4);
+            // row+64 + packedWordShift*8 into 32B-aligned predicates at row+0/32
+            // using vector unaligned loads, overlapping with the previous MTE3.
+            ExtractPackedTreeMaskToPredicates(maskUbAddr, m, 64U + packedWordShift * 8U);
         }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
         if (isFirstKvSTile) {
             if (n > 64) {
                 ComputeScaleAndMaxMask<ElementInput, ElementOutput, false, true>(
@@ -1630,6 +1617,33 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             Compares<uint8_t, AscendC::CMPMODE::EQ>(pregKeep, rawMask, static_cast<uint8_t>(0), pregAll);
             StoreAlign<uint8_t, MaskDist::DIST_NORM>(row, pregKeep);
         }
+    }
+
+    // Extract the 16B packed keep-bit tile from the 32B-aligned staging window
+    // at row+64 + (packedWordShift*8) into 32B-aligned predicates at row+0 and
+    // row+32 using unaligned vector loads and predicated 8B stores, replacing
+    // the scalar 64-bit UB load/store loop and MTE2_S / S_V barriers.
+    __simd_vf__ static inline void
+    ExtractPackedTreeMaskToPredicates(__ubuf__ ElementMask* maskUb, uint16_t m, uint32_t srcByteOffset)
+    {
+        using namespace AscendC::MicroAPI;
+        RegTensor<uint8_t> vLo;
+        RegTensor<uint8_t> vHi;
+        uint32_t predBytes = 8;
+        MaskReg preg8 = UpdateMask<uint8_t>(predBytes);
+        for (uint16_t i = 0; i < m; ++i) {
+            __ubuf__ uint8_t* row = reinterpret_cast<__ubuf__ uint8_t*>(maskUb + i * 128);
+            __ubuf__ uint8_t* src = row + srcByteOffset;
+            UnalignRegForLoad uregLo;
+            UnalignRegForLoad uregHi;
+            LoadUnAlignPre(uregLo, src);
+            LoadUnAlign(vLo, uregLo, src);
+            LoadUnAlignPre(uregHi, src + 8);
+            LoadUnAlign(vHi, uregHi, src + 8);
+            StoreAlign<uint8_t, StoreDist::DIST_NORM>(row, vLo, preg8);
+            StoreAlign<uint8_t, StoreDist::DIST_NORM>(row + 32, vHi, preg8);
+        }
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     }
 
     template <typename ElementS, typename ElementP, bool isUpdate, bool IsPackedKeep = false>
