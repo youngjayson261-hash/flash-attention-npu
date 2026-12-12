@@ -1,0 +1,1008 @@
+/**
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
+
+#ifndef CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_ONLINE_SOFTMAX_NO_MASK_HPP_T
+#define CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_ONLINE_SOFTMAX_NO_MASK_HPP_T
+
+#include "catlass/catlass.hpp"
+#include "catlass/arch/cross_core_sync.hpp"
+#include "catlass/arch/resource.hpp"
+#include "catlass/epilogue/dispatch_policy.hpp"
+#include "catlass/epilogue/tile/tile_copy.hpp"
+#include "catlass/gemm_coord.hpp"
+#include "catlass/matrix_coord.hpp"
+#include "fa_block.h"
+
+namespace Catlass::Epilogue::Block {
+
+template <class OutputType_, class InputType_, class MaskType_, LseModeT LSE_MODE_, bool HAS_SOFTCAP_>
+class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_>, OutputType_, InputType_, MaskType_> {
+  public:
+    using DispatchPolicy = EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_>;
+    using ArchTag = typename DispatchPolicy::ArchTag;
+    using ElementOutput = typename OutputType_::Element;
+    using ElementInput = typename InputType_::Element;
+    using ElementMask = typename MaskType_::Element;
+
+    using LayoutOutput = typename OutputType_::Layout;
+    using LayoutInput = typename InputType_::Layout;
+    using LayoutMask = typename MaskType_::Layout;
+
+    static constexpr LseModeT LSE_MODE = DispatchPolicy::LSE_MODE;
+
+    static constexpr uint32_t BLOCK_SIZE_IN_BYTE = 32;
+    static constexpr uint32_t REPEAT_SIZE_IN_BYTE = 256;
+    static constexpr uint32_t FLOAT_BLOCK_SIZE = 8;
+    static constexpr uint32_t FLOAT_VECTOR_SIZE = 64;
+    static constexpr uint32_t HALF_VECTOR_SIZE = 128;
+    static constexpr uint32_t BLOCK_SIZE = 16;
+    static constexpr uint32_t UB_UINT8_VECTOR_SIZE = 1024;
+    static constexpr uint32_t UB_UINT8_BLOCK_SIZE = 16384;
+    static constexpr uint32_t VECTOR_SIZE = 128;
+    static constexpr uint32_t MAX_UB_S_ELEM_NUM = 8192;
+
+    static constexpr uint32_t DIRECT_REDUCED_OFFSET = 6 * UB_UINT8_VECTOR_SIZE / sizeof(float);
+    static constexpr uint32_t ROW_OPS_SPEC_MASK_32 = 32;
+    static constexpr uint32_t ROW_OPS_SPEC_MASK_4 = 4;
+    static constexpr uint32_t MAX_ROW_NUM_SUB_CORE = 256;
+    static constexpr int64_t UB_FLOAT_LINE_SIZE = 64;
+    static constexpr uint32_t TASK_STATE_SLOTS = 3;
+    static constexpr uint32_t TASK_GM_UB_TENSOR_OFFSET =
+        11 * UB_UINT8_BLOCK_SIZE + 4 * UB_UINT8_VECTOR_SIZE + 2 * REPEAT_SIZE_IN_BYTE;
+    static constexpr uint32_t TASK_GL_UB_TENSOR_OFFSET =
+        TASK_GM_UB_TENSOR_OFFSET + TASK_STATE_SLOTS * MAX_ROW_NUM_SUB_CORE * sizeof(float);
+
+    __aicore__ inline BlockEpilogue() {}
+
+    __aicore__ inline ~BlockEpilogue() {}
+
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, float scaleValue_, float softcapValue_,
+                                float rescaleThreshold_ = 4.0f)
+    {
+        // Allocate UB space
+        constexpr uint32_t LS_UB_TENSOR_OFFSET = 0;
+        constexpr uint32_t LP_UB_TENSOR_OFFSET = 4 * UB_UINT8_BLOCK_SIZE;
+        constexpr uint32_t MASK_UB_TENSOR_OFFSET = 11 * UB_UINT8_BLOCK_SIZE;
+        constexpr uint32_t MASK32_UB_TENSOR_OFFSET = 4 * UB_UINT8_BLOCK_SIZE;
+        constexpr uint32_t MASK16_UB_TENSOR_OFFSET = 5 * UB_UINT8_BLOCK_SIZE;
+        constexpr uint32_t TV_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE;
+        constexpr uint32_t LM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 8 * UB_UINT8_VECTOR_SIZE;
+        constexpr uint32_t SOFTCAP_UB_TENSOR_OFFSET = 6 * UB_UINT8_BLOCK_SIZE;
+
+        constexpr uint32_t HM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE;
+        constexpr uint32_t LL_UB_TENSOR_OFFSET =
+            10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + REPEAT_SIZE_IN_BYTE;
+        constexpr uint32_t GM_UB_TENSOR_OFFSET =
+            10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + 2 * REPEAT_SIZE_IN_BYTE;
+        constexpr uint32_t GL_UB_TENSOR_OFFSET =
+            10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + 5 * REPEAT_SIZE_IN_BYTE;
+        constexpr uint32_t DM_UB_TENSOR_OFFSET =
+            10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + 8 * REPEAT_SIZE_IN_BYTE;
+
+        scaleValue = scaleValue_;
+        softcapValue = softcapValue_;
+        rescaleThreshold = rescaleThreshold_;
+        lsUbTensor = resource.ubBuf.template GetBufferByByte<float>(LS_UB_TENSOR_OFFSET);
+        lpUbTensor = resource.ubBuf.template GetBufferByByte<ElementOutput>(LP_UB_TENSOR_OFFSET);
+        maskUbTensor = resource.ubBuf.template GetBufferByByte<ElementMask>(MASK_UB_TENSOR_OFFSET);
+        maskUbTensor16 = resource.ubBuf.template GetBufferByByte<half>(MASK16_UB_TENSOR_OFFSET);
+        maskUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(MASK32_UB_TENSOR_OFFSET);
+        softcapUbTensor = resource.ubBuf.template GetBufferByByte<float>(SOFTCAP_UB_TENSOR_OFFSET);
+        lmUbTensor = resource.ubBuf.template GetBufferByByte<float>(LM_UB_TENSOR_OFFSET);
+        hmUbTensor = resource.ubBuf.template GetBufferByByte<float>(HM_UB_TENSOR_OFFSET);
+        gmUbTensor = resource.ubBuf.template GetBufferByByte<float>(GM_UB_TENSOR_OFFSET);
+        dmUbTensor = resource.ubBuf.template GetBufferByByte<float>(DM_UB_TENSOR_OFFSET);
+        llUbTensor = resource.ubBuf.template GetBufferByByte<float>(LL_UB_TENSOR_OFFSET);
+        tvUbTensor = resource.ubBuf.template GetBufferByByte<float>(TV_UB_TENSOR_OFFSET);
+        glUbTensor = resource.ubBuf.template GetBufferByByte<float>(GL_UB_TENSOR_OFFSET);
+    }
+
+    __aicore__ inline void SetVecMask(int32_t len)
+    {
+        uint64_t mask = 0;
+        uint64_t one = 1;
+        uint64_t temp = len % FLOAT_VECTOR_SIZE;
+        for (int64_t i = 0; i < temp; i++) {
+            mask |= one << i;
+        }
+
+        if (len == VECTOR_SIZE || len == 0) {
+            AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+        } else if (len >= FLOAT_VECTOR_SIZE) {
+            AscendC::SetVectorMask<int8_t>(mask, (uint64_t)-1);
+        } else {
+            AscendC::SetVectorMask<int8_t>(0x0, mask);
+        }
+    }
+
+    __aicore__ inline void SetBlockReduceMask(int32_t len)
+    {
+        if (len > 8 || len < 1) {
+            AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+            return;
+        }
+        uint64_t subMask = ((uint64_t)1 << len) - 1;
+        uint64_t maskValue = (subMask << 48) + (subMask << 32) + (subMask << 16) + subMask + (subMask << 56) +
+                             (subMask << 40) + (subMask << 24) + (subMask << 8);
+        AscendC::SetVectorMask<int8_t>(maskValue, maskValue);
+    }
+
+    __aicore__ inline void Rowsum(const AscendC::LocalTensor<float>& srcUb, const AscendC::LocalTensor<float>& outUb,
+                                  const AscendC::LocalTensor<float>& partial, uint32_t numRowsRound, uint32_t numElems,
+                                  uint32_t numElemsAligned)
+    {
+        const uint32_t partialRowBlocks = CeilDiv(numElems, FLOAT_VECTOR_SIZE);
+        const auto reduced = partial[DIRECT_REDUCED_OFFSET];
+        for (uint32_t v = 0; v < numElems; v += FLOAT_VECTOR_SIZE) {
+            const uint32_t valid = AscendC::Std::min(numElems - v, FLOAT_VECTOR_SIZE);
+            const uint64_t mask = valid == FLOAT_VECTOR_SIZE ? UINT64_MAX : ((1ULL << valid) - 1ULL);
+            AscendC::SetVectorMask<int8_t>(0, mask);
+            AscendC::BlockReduceSum<float, false>(partial[v / FLOAT_BLOCK_SIZE], srcUb[v], numRowsRound, 0,
+                                                  partialRowBlocks, 1, numElemsAligned / FLOAT_BLOCK_SIZE);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        // Exclude unwritten tail slots instead of initializing shared scratch.
+        const uint32_t validSlots = (partialRowBlocks - 1) * FLOAT_BLOCK_SIZE +
+                                    CeilDiv(numElems - (partialRowBlocks - 1) * FLOAT_VECTOR_SIZE, FLOAT_BLOCK_SIZE);
+        SetVecMask(validSlots);
+        AscendC::BlockReduceSum<float, false>(reduced, partial, numRowsRound, 0, 1, 1, partialRowBlocks);
+        AscendC::PipeBarrier<PIPE_V>();
+        SetBlockReduceMask(partialRowBlocks);
+        AscendC::BlockReduceSum<float, false>(outUb, reduced, numRowsRound / FLOAT_BLOCK_SIZE, 0, 1, 1, 8);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+    }
+
+    __aicore__ inline void Rowmax(const AscendC::LocalTensor<float>& srcUb, const AscendC::LocalTensor<float>& outUb,
+                                  const AscendC::LocalTensor<float>& partial, uint32_t numRowsRound, uint32_t numElems,
+                                  uint32_t numElemsAligned)
+    {
+        const uint32_t partialRowBlocks = CeilDiv(numElems, FLOAT_VECTOR_SIZE);
+        const auto reduced = partial[DIRECT_REDUCED_OFFSET];
+        for (uint32_t v = 0; v < numElems; v += FLOAT_VECTOR_SIZE) {
+            const uint32_t valid = AscendC::Std::min(numElems - v, FLOAT_VECTOR_SIZE);
+            const uint64_t mask = valid == FLOAT_VECTOR_SIZE ? UINT64_MAX : ((1ULL << valid) - 1ULL);
+            AscendC::SetVectorMask<int8_t>(0, mask);
+            AscendC::BlockReduceMax<float, false>(partial[v / FLOAT_BLOCK_SIZE], srcUb[v], numRowsRound, 0,
+                                                  partialRowBlocks, 1, numElemsAligned / FLOAT_BLOCK_SIZE);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        // Exclude unwritten tail slots instead of initializing shared scratch.
+        const uint32_t validSlots = (partialRowBlocks - 1) * FLOAT_BLOCK_SIZE +
+                                    CeilDiv(numElems - (partialRowBlocks - 1) * FLOAT_VECTOR_SIZE, FLOAT_BLOCK_SIZE);
+        SetVecMask(validSlots);
+        AscendC::BlockReduceMax<float, false>(reduced, partial, numRowsRound, 0, 1, 1, partialRowBlocks);
+        AscendC::PipeBarrier<PIPE_V>();
+        SetBlockReduceMask(partialRowBlocks);
+        AscendC::BlockReduceMax<float, false>(outUb, reduced, numRowsRound / FLOAT_BLOCK_SIZE, 0, 1, 1, 8);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+    }
+
+    __aicore__ inline void OperatePreMaskUb(uint32_t rowNumCurLoop, uint32_t columnNumRound)
+    {
+        UpCastMask<half, ElementMask>(maskUbTensor16, maskUbTensor, rowNumCurLoop, columnNumRound);
+        UpCastMask<float, half>(maskUbTensor32, maskUbTensor16, rowNumCurLoop, columnNumRound);
+        uint32_t repeatTimes = CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE);
+        AscendC::UnaryRepeatParams repeatParams(1, 1, 8, 8);
+        AscendC::Adds<float, false>(maskUbTensor32, maskUbTensor32, -1.0f, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Abs<float, false>(maskUbTensor32, maskUbTensor32, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void OperateNextMaskUb(uint32_t rowNumCurLoop, uint32_t columnNumRound)
+    {
+        UpCastMask<half, ElementMask>(maskUbTensor16, maskUbTensor, rowNumCurLoop, columnNumRound);
+        UpCastMask<float, half>(maskUbTensor32, maskUbTensor16, rowNumCurLoop, columnNumRound);
+    }
+
+    __aicore__ inline void CopySGmToUb(AscendC::GlobalTensor<ElementInput> gInput, uint32_t sUbOffset,
+                                       uint32_t rowNumCurLoop, uint32_t columnNumRound, uint32_t columnNumPad)
+    {
+        AscendC::DataCopy(lsUbTensor[sUbOffset], gInput,
+                          AscendC::DataCopyParams(rowNumCurLoop, columnNumRound / FLOAT_BLOCK_SIZE,
+                                                  (columnNumPad - columnNumRound) / FLOAT_BLOCK_SIZE, 0));
+    }
+
+    __aicore__ inline void CopyMaskGmToUb(AscendC::GlobalTensor<ElementMask> gMask, uint32_t columnNum,
+                                          uint32_t columnNumRound, uint32_t maskStride, uint32_t tokenNumPerHead,
+                                          uint32_t proTokenIdx, uint32_t proTokenNum, uint32_t integralHeadNum,
+                                          uint32_t epiTokenNum, bool /*isNextMask*/)
+    {
+        uint32_t maskRowLen = RoundUp(columnNum, (uint32_t)8) * sizeof(ElementMask);
+        uint32_t innerUbRowOffset = 0;
+        if (proTokenNum != 0) {
+            AscendC::DataCopyPad(maskUbTensor[innerUbRowOffset], gMask[proTokenIdx * maskStride],
+                                 AscendC::DataCopyExtParams(proTokenNum, columnNum * sizeof(ElementMask),
+                                                            (maskStride - columnNum) * sizeof(ElementMask), 0, 0),
+                                 AscendC::DataCopyPadExtParams<ElementMask>(false, 0, 0, 0));
+            innerUbRowOffset += proTokenNum * columnNumRound;
+        }
+        for (uint32_t headIdx = 0; headIdx < integralHeadNum; headIdx++) {
+            AscendC::DataCopyPad(maskUbTensor[innerUbRowOffset], gMask,
+                                 AscendC::DataCopyExtParams(tokenNumPerHead, columnNum * sizeof(ElementMask),
+                                                            (maskStride - columnNum) * sizeof(ElementMask), 0, 0),
+                                 AscendC::DataCopyPadExtParams<ElementMask>(false, 0, 0, 0));
+            innerUbRowOffset += tokenNumPerHead * columnNumRound;
+        }
+        if (epiTokenNum != 0) {
+            AscendC::DataCopyPad(maskUbTensor[innerUbRowOffset], gMask,
+                                 AscendC::DataCopyExtParams(epiTokenNum, columnNum * sizeof(ElementMask),
+                                                            (maskStride - columnNum) * sizeof(ElementMask), 0, 0),
+                                 AscendC::DataCopyPadExtParams<ElementMask>(false, 0, 0, 0));
+        }
+    }
+
+    __aicore__ inline void ScaleS(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNumRound)
+    {
+        AscendC::Muls<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], scaleValue, (uint64_t)0,
+                                    CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE),
+                                    AscendC::UnaryRepeatParams(1, 1, 8, 8));
+
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void ApplySoftcap(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNumRound)
+    {
+        uint32_t repeatTimes = CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE);
+        AscendC::UnaryRepeatParams repeatParams(1, 1, 8, 8);
+        AscendC::BinaryRepeatParams binaryParams(1, 1, 1, 8, 8, 8);
+        auto sTile = lsUbTensor[sUbOffset];
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+        AscendC::Mins<float, false>(sTile, sTile, 17.6f, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Exp<float, false>(sTile, sTile, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Adds<float, false>(softcapUbTensor, sTile, -1.0f, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Adds<float, false>(sTile, sTile, 1.0f, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Div<float, false>(sTile, softcapUbTensor, sTile, (uint64_t)0, repeatTimes, binaryParams);
+        AscendC::Muls<float, false>(sTile, sTile, softcapValue, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+    }
+
+    template <typename ElementMaskDst, typename ElementMaskSrc>
+    __aicore__ inline void UpCastMask(const AscendC::LocalTensor<ElementMaskDst>& maskUbTensorDst,
+                                      const AscendC::LocalTensor<ElementMaskSrc>& maskUbTensorSrc,
+                                      uint32_t rowNumCurLoop, uint32_t columnNumRound)
+    {
+        AscendC::Cast<ElementMaskDst, ElementMaskSrc, false>(
+            maskUbTensorDst, maskUbTensorSrc, AscendC::RoundMode::CAST_NONE, (uint64_t)0,
+            CeilDiv(rowNumCurLoop * columnNumRound, (uint32_t)(REPEAT_SIZE_IN_BYTE / sizeof(ElementMaskDst))),
+            AscendC::UnaryRepeatParams(1, 1, 8, 4));
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void ApplyMask(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNumRound,
+                                     uint32_t maskColumnRound, uint32_t addMaskUbOffset)
+    {
+        AscendC::Muls<float, false>(maskUbTensor32, maskUbTensor32, (float)-3e38, (uint64_t)0,
+                                    CeilDiv(rowNumCurLoop * maskColumnRound, FLOAT_VECTOR_SIZE),
+                                    AscendC::UnaryRepeatParams(1, 1, 8, 8));
+        AscendC::PipeBarrier<PIPE_V>();
+        if (maskColumnRound == columnNumRound) {
+            AscendC::Add<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], maskUbTensor32, (uint64_t)0,
+                                       CeilDiv(rowNumCurLoop * maskColumnRound, FLOAT_VECTOR_SIZE),
+                                       AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+        } else {
+            // Trim the mask span so it never crosses the tile into the next row's UB
+            uint32_t maskAddNum = AscendC::Std::min(maskColumnRound, columnNumRound - addMaskUbOffset);
+            uint32_t loop = maskAddNum / FLOAT_VECTOR_SIZE;
+            for (uint32_t i = 0; i < loop; i++) {
+                AscendC::Add<float, false>(lsUbTensor[sUbOffset][addMaskUbOffset + i * FLOAT_VECTOR_SIZE],
+                                           lsUbTensor[sUbOffset][addMaskUbOffset + i * FLOAT_VECTOR_SIZE],
+                                           maskUbTensor32[i * FLOAT_VECTOR_SIZE], (uint64_t)0, rowNumCurLoop,
+                                           AscendC::BinaryRepeatParams(1, 1, 1, columnNumRound / FLOAT_BLOCK_SIZE,
+                                                                       columnNumRound / FLOAT_BLOCK_SIZE,
+                                                                       maskColumnRound / FLOAT_BLOCK_SIZE));
+            }
+            if (maskAddNum % FLOAT_VECTOR_SIZE > 0) {
+                SetVecMask(maskAddNum % FLOAT_VECTOR_SIZE);
+                AscendC::Add<float, false>(lsUbTensor[sUbOffset][addMaskUbOffset + loop * FLOAT_VECTOR_SIZE],
+                                           lsUbTensor[sUbOffset][addMaskUbOffset + loop * FLOAT_VECTOR_SIZE],
+                                           maskUbTensor32[loop * FLOAT_VECTOR_SIZE], (uint64_t)0, rowNumCurLoop,
+                                           AscendC::BinaryRepeatParams(1, 1, 1, columnNumRound / FLOAT_BLOCK_SIZE,
+                                                                       columnNumRound / FLOAT_BLOCK_SIZE,
+                                                                       maskColumnRound / FLOAT_BLOCK_SIZE));
+                AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+            }
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void CalcLocalRowMax(uint32_t sUbOffset, uint32_t rowNumCurLoopRound, uint32_t columnNum,
+                                           uint32_t columnNumRound, uint32_t rowOffset)
+    {
+        // *** lm = rowmax(ls32)
+        Rowmax(lsUbTensor[sUbOffset], lmUbTensor[rowOffset], tvUbTensor, rowNumCurLoopRound, columnNum, columnNumRound);
+    }
+
+    __aicore__ inline void UpdateGlobalRowMax(uint32_t rowNumCurLoop, uint32_t rowNumCurLoopRound, uint32_t columnNum,
+                                              uint32_t columnNumRound, uint32_t dmUbOffsetCurCycle,
+                                              uint32_t stateRowOffset, uint32_t rowOffset, uint32_t isFirstStackTile)
+    {
+        if (isFirstStackTile) {
+            AscendC::DataCopy(hmUbTensor[rowOffset], lmUbTensor[rowOffset],
+                              AscendC::DataCopyParams(1, rowNumCurLoopRound / FLOAT_BLOCK_SIZE, 0, 0));
+            AscendC::DataCopy(gmUbTensor[stateRowOffset], lmUbTensor[rowOffset],
+                              AscendC::DataCopyParams(1, rowNumCurLoopRound / FLOAT_BLOCK_SIZE, 0, 0));
+            AscendC::PipeBarrier<PIPE_V>();
+            return;
+        } else {
+            SetVecMask(rowNumCurLoop);
+            // Compute hm directly before the correction gm - hm. Reconstructing
+            // hm from gm - min(0, gm - max(lm, gm) + threshold) loses the finite
+            // maximum when gm=-3e38 after a fully masked tile. That can overflow
+            // the FP16 probabilities when the next tile has valid keys.
+            if (rescaleThreshold > 0.0f) {
+                // hm = max(gm, lm - threshold).
+                AscendC::Adds<float, false>(hmUbTensor[rowOffset], lmUbTensor[rowOffset], -rescaleThreshold,
+                                            (uint64_t)0, 1, AscendC::UnaryRepeatParams(1, 1, 8, 8));
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Max<float, false>(hmUbTensor[rowOffset], hmUbTensor[rowOffset], gmUbTensor[stateRowOffset],
+                                           (uint64_t)0, 1, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            } else {
+                AscendC::Max<float, false>(hmUbTensor[rowOffset], lmUbTensor[rowOffset], gmUbTensor[stateRowOffset],
+                                           (uint64_t)0, 1, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Sub<float, false>(dmUbTensor[dmUbOffsetCurCycle], gmUbTensor[stateRowOffset],
+                                       hmUbTensor[rowOffset], (uint64_t)0, 1,
+                                       AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
+            // *** dm = exp(dm)
+            AscendC::Exp<float, false>(dmUbTensor[dmUbOffsetCurCycle], dmUbTensor[dmUbOffsetCurCycle], (uint64_t)0, 1,
+                                       AscendC::UnaryRepeatParams(1, 1, 8, 8));
+        }
+        AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+        AscendC::PipeBarrier<PIPE_V>();
+        // *** gm = hm
+        AscendC::DataCopy(gmUbTensor[stateRowOffset], hmUbTensor[rowOffset],
+                          AscendC::DataCopyParams(1, rowNumCurLoopRound / FLOAT_BLOCK_SIZE, 0, 0));
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void CalcExp(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t rowNumCurLoopRound,
+                                   uint32_t columnNum, uint32_t columnNumRound, uint32_t rowOffset)
+    {
+        // *** hm_block = expand_to_block(hm), 存放于 tv
+        AscendC::Brcb(tvUbTensor.template ReinterpretCast<uint32_t>(),
+                      hmUbTensor[rowOffset].template ReinterpretCast<uint32_t>(), rowNumCurLoopRound / FLOAT_BLOCK_SIZE,
+                      AscendC::BrcbRepeatParams(1, 8));
+        AscendC::PipeBarrier<PIPE_V>();
+        auto sTile = lsUbTensor[sUbOffset];
+        // *** ls = ls - hm_block
+        for (uint32_t subIdx = 0; subIdx < columnNum / FLOAT_VECTOR_SIZE; ++subIdx) {
+            AscendC::Sub<float, false>(sTile[subIdx * FLOAT_VECTOR_SIZE], sTile[subIdx * FLOAT_VECTOR_SIZE], tvUbTensor,
+                                       (uint64_t)0, rowNumCurLoop,
+                                       AscendC::BinaryRepeatParams(1, 1, 0, columnNumRound / FLOAT_BLOCK_SIZE,
+                                                                   columnNumRound / FLOAT_BLOCK_SIZE, 1));
+        }
+        if (columnNum % FLOAT_VECTOR_SIZE > 0) {
+            SetVecMask(columnNum % FLOAT_VECTOR_SIZE);
+            AscendC::Sub<float, false>(sTile[columnNum / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
+                                       sTile[columnNum / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
+                                       (uint64_t)0, rowNumCurLoop,
+                                       AscendC::BinaryRepeatParams(1, 1, 0, columnNumRound / FLOAT_BLOCK_SIZE,
+                                                                   columnNumRound / FLOAT_BLOCK_SIZE, 1));
+            AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        // *** ls = exp(ls)
+        AscendC::Exp<float, false>(sTile, sTile, (uint64_t)0,
+                                   CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE),
+                                   AscendC::UnaryRepeatParams(1, 1, 8, 8));
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void CalcLocalRowSum(uint32_t sUbOffset, uint32_t rowNumCurLoopRound, uint32_t columnNum,
+                                           uint32_t columnNumRound, uint32_t rowOffset)
+    {
+        // *** ll = rowsum(ls32)
+        Rowsum(lsUbTensor[sUbOffset], llUbTensor[rowOffset], tvUbTensor, rowNumCurLoopRound, columnNum, columnNumRound);
+    }
+
+    __aicore__ inline void UpdateGlobalRowSum(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t rowNumCurLoopRound,
+                                              uint32_t dmUbOffsetCurCycle, uint32_t stateRowOffset, uint32_t rowOffset,
+                                              uint32_t isFirstStackTile)
+    {
+        if (isFirstStackTile) {
+            // *** gl = ll
+            AscendC::DataCopy(glUbTensor[stateRowOffset], llUbTensor[rowOffset],
+                              AscendC::DataCopyParams(1, rowNumCurLoopRound / FLOAT_BLOCK_SIZE, 0, 0));
+            AscendC::PipeBarrier<PIPE_V>();
+        } else {
+            SetVecMask(rowNumCurLoop);
+            auto glTile = glUbTensor[stateRowOffset];
+            auto dmTile = dmUbTensor[dmUbOffsetCurCycle];
+            auto llTile = llUbTensor[rowOffset];
+            // *** gl = dm * gl
+            AscendC::Mul<float, false>(glTile, dmTile, glTile, (uint64_t)0, 1,
+                                       AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
+            // *** gl = ll + gl
+            AscendC::Add<float, false>(glTile, glTile, llTile, (uint64_t)0, 1,
+                                       AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+        }
+    }
+
+    __aicore__ inline void DownCastP(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNumRound)
+    {
+        // *** lp = castfp32to16(ls)
+        if (std::is_same<ElementOutput, bfloat16_t>::value) {
+            AscendC::Cast<ElementOutput, float, false>(
+                lpUbTensor[sUbOffset], lsUbTensor[sUbOffset], AscendC::RoundMode::CAST_RINT, (uint64_t)0,
+                CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE), AscendC::UnaryRepeatParams(1, 1, 4, 8));
+        } else {
+            AscendC::Cast<ElementOutput, float, false>(
+                lpUbTensor[sUbOffset], lsUbTensor[sUbOffset], AscendC::RoundMode::CAST_NONE, (uint64_t)0,
+                CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE), AscendC::UnaryRepeatParams(1, 1, 4, 8));
+        }
+    }
+
+    __aicore__ inline void CopyPUbToGm(AscendC::GlobalTensor<ElementOutput> gOutput, uint32_t sUbOffset,
+                                       uint32_t rowNumCurLoop, uint32_t columnNumRound, uint32_t columnNumPad)
+    {
+        AscendC::DataCopy(gOutput, lpUbTensor[sUbOffset],
+                          AscendC::DataCopyParams(rowNumCurLoop, columnNumRound / BLOCK_SIZE, 0,
+                                                  (columnNumPad - columnNumRound) / BLOCK_SIZE));
+    }
+
+    template <bool doTriUMask>
+    __aicore__ inline void
+    SubCoreCompute(AscendC::GlobalTensor<ElementOutput> gOutput, const LayoutOutput& layoutOutput, uint32_t rowOffset,
+                   uint32_t isFirstStackTile, uint32_t isLastNoMaskStackTile, uint32_t isFirstRowLoop,
+                   uint32_t isLastRowLoop, uint32_t columnNumRound, uint32_t pingpongFlag, uint32_t curStackTileMod,
+                   uint32_t taskStateSlot, bool isSplitKV, bool startsWithMaskThenNomaskFlag = false)
+    {
+        uint32_t rowNumCurLoop = layoutOutput.shape(0);
+        uint32_t rowNumCurLoopRound = RoundUp(rowNumCurLoop, FLOAT_BLOCK_SIZE);
+        uint32_t columnNum = layoutOutput.shape(1);
+        uint32_t columnNumPad = layoutOutput.stride(0);
+        uint32_t sUbOffset = pingpongFlag * MAX_UB_S_ELEM_NUM;
+        uint32_t dmUbOffsetCurCycle = curStackTileMod * MAX_ROW_NUM_SUB_CORE + rowOffset;
+        uint32_t stateRowOffset = taskStateSlot * 64 + rowOffset;
+
+        // The cross-task WAR guard on lseStagingUbTensor (MTE3_V with the
+        // taskStateSlot event) lives in the LSE epilogue, at the point where the
+        // staging buffer is rewritten. Waiting here instead would stall this
+        // task's first softmax tile behind the previous tasks' LSE stores.
+        if constexpr (!doTriUMask) {
+            if (isLastNoMaskStackTile && isLastRowLoop) {
+                if (!startsWithMaskThenNomaskFlag) {
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+            }
+        } else {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+        }
+
+        CalcLocalRowMax(sUbOffset, rowNumCurLoopRound, columnNum, columnNumRound, rowOffset);
+        UpdateGlobalRowMax(rowNumCurLoop, rowNumCurLoopRound, columnNum, columnNumRound, dmUbOffsetCurCycle,
+                           stateRowOffset, rowOffset, isFirstStackTile);
+
+        CalcExp(sUbOffset, rowNumCurLoop, rowNumCurLoopRound, columnNum, columnNumRound, rowOffset);
+        if constexpr (!doTriUMask) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(pingpongFlag);
+        }
+
+        DownCastP(sUbOffset, rowNumCurLoop, columnNumRound);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(pingpongFlag);
+
+        CalcLocalRowSum(sUbOffset, rowNumCurLoopRound, columnNum, columnNumRound, rowOffset);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(pingpongFlag);
+
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(pingpongFlag);
+        CopyPUbToGm(gOutput, sUbOffset, rowNumCurLoop, columnNumRound, columnNumPad);
+
+        if constexpr (doTriUMask) {
+            // Mask conversion aliases both P buffers; release both after the P store.
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+        } else {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(pingpongFlag);
+        }
+        UpdateGlobalRowSum(sUbOffset, rowNumCurLoop, rowNumCurLoopRound, dmUbOffsetCurCycle, stateRowOffset, rowOffset,
+                           isFirstStackTile);
+    }
+
+    __aicore__ inline void operator()(AscendC::GlobalTensor<ElementOutput> gOutput,
+                                      AscendC::GlobalTensor<ElementInput> gInput, const LayoutOutput& layoutOutput,
+                                      const LayoutInput& layoutInput, GemmCoord actualBlockShape,
+                                      uint32_t isFirstStackTile, uint32_t isLastNoMaskStackTile, uint32_t qSBlockSize,
+                                      uint32_t qNBlockSize, uint32_t curStackTileMod, uint32_t taskStateSlot,
+                                      Arch::CrossCoreFlag qkReady, uint32_t& softmaxPingPongFlag,
+                                      bool isSplitKV = false, bool startsWithMaskTile = false,
+                                      bool startsWithMaskThenNomaskFlag = false)
+    {
+        uint32_t rowNum = actualBlockShape.m();
+        uint32_t columnNum = actualBlockShape.n();
+        uint32_t columnNumRound = RoundUp(columnNum, BLOCK_SIZE);
+        uint32_t columnNumPad = layoutInput.stride(0);
+
+        uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+        uint32_t subBlockNum = AscendC::GetSubBlockNum();
+
+        uint32_t qNSplitSubBlock = qNBlockSize / subBlockNum;
+        uint32_t qNThisSubBlock = (qNBlockSize == 1)   ? 0
+                                  : (subBlockIdx == 1) ? (qNBlockSize - qNSplitSubBlock)
+                                                       : qNSplitSubBlock;
+        uint32_t rowSplitSubBlock = (qNBlockSize == 1) ? (qSBlockSize / 2) : (qSBlockSize * qNSplitSubBlock);
+        uint32_t rowActualThisSubBlock = (subBlockIdx == 1) ? (rowNum - rowSplitSubBlock) : rowSplitSubBlock;
+        uint32_t rowOffsetThisSubBlock = subBlockIdx * rowSplitSubBlock;
+        uint32_t maxRowNumPerLoop = MAX_UB_S_ELEM_NUM / columnNumRound;
+        uint32_t rowNumTile = RoundDown(maxRowNumPerLoop, FLOAT_BLOCK_SIZE);
+        rowNumTile = AscendC::Std::min(rowNumTile, FLOAT_VECTOR_SIZE);
+        uint32_t rowLoopNum = CeilDiv(rowActualThisSubBlock, rowNumTile);
+        uint32_t preLoad = 1;
+
+        // The idle vector core must still consume this stack's QK-ready flag.
+        if (rowActualThisSubBlock == 0) {
+            Arch::CrossCoreWaitFlag(qkReady);
+            return;
+        }
+
+        for (uint32_t rowLoopIdx = 0; rowLoopIdx < rowLoopNum + preLoad; rowLoopIdx++) {
+            if (rowLoopIdx < rowLoopNum) {
+                uint32_t pingpongFlag = softmaxPingPongFlag % 2;
+                uint32_t rowOffsetCurLoop = rowLoopIdx * rowNumTile;
+                uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
+                uint32_t rowNumCurLoop =
+                    (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
+
+                int64_t offsetInput = layoutInput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
+                auto gInputCurLoop = gInput[offsetInput];
+
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(pingpongFlag);
+                if (startsWithMaskTile && rowLoopIdx == 0) {
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+                }
+                // Delay QK-ready until the first S load to overlap scalar setup.
+                if (rowLoopIdx == 0) {
+                    Arch::CrossCoreWaitFlag(qkReady);
+                }
+                CopySGmToUb(gInputCurLoop, (pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound,
+                            columnNumPad);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+            }
+            if (rowLoopIdx >= preLoad) {
+                uint32_t delayedRowLoopIdx = rowLoopIdx - preLoad;
+                uint32_t pingpongFlag = (softmaxPingPongFlag - 1) % 2;
+                uint32_t rowOffsetCurLoop = delayedRowLoopIdx * rowNumTile;
+                uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
+                uint32_t rowNumCurLoop =
+                    (delayedRowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
+
+                int64_t offsetOutput = layoutOutput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
+                auto gOutputCurLoop = gOutput[offsetOutput];
+                auto layoutOutputCurLoop = layoutOutput.GetTileLayout(MatrixCoord(rowNumCurLoop, columnNum));
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+                ScaleS((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                if constexpr (HAS_SOFTCAP_) {
+                    ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                }
+                SubCoreCompute<false>(gOutputCurLoop, layoutOutputCurLoop, rowOffsetCurLoop, isFirstStackTile,
+                                      isLastNoMaskStackTile, (delayedRowLoopIdx == 0),
+                                      (delayedRowLoopIdx == rowLoopNum - 1), columnNumRound, pingpongFlag,
+                                      curStackTileMod, taskStateSlot, isSplitKV, startsWithMaskThenNomaskFlag);
+            }
+            if (rowLoopIdx < rowLoopNum) {
+                softmaxPingPongFlag++;
+            }
+        }
+    }
+
+    __aicore__ inline void
+    operator()(AscendC::GlobalTensor<ElementOutput> gOutput, AscendC::GlobalTensor<ElementInput> gInput,
+               AscendC::GlobalTensor<ElementMask> gMask, const LayoutOutput& layoutOutput,
+               const LayoutInput& layoutInput, const LayoutInput& layoutMask, GemmCoord actualBlockShape,
+               uint32_t isFirstStackTile, uint32_t qSBlockSize, uint32_t qNBlockSize, uint32_t curStackTileMod,
+               uint32_t taskStateSlot, Arch::CrossCoreFlag qkReady, uint32_t& softmaxPingPongFlag, int64_t triUp,
+               uint32_t triDown, uint32_t kvSStartIdx, uint32_t kvSEndIdx, bool isSplitKV = false)
+    {
+        uint32_t rowNum = actualBlockShape.m();
+        uint32_t columnNum = actualBlockShape.n();
+        uint32_t columnNumRound = RoundUp(columnNum, BLOCK_SIZE_IN_BYTE);
+        uint32_t columnNumPad = layoutInput.stride(0);
+        uint32_t maskStride = layoutMask.stride(0);
+        uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+        uint32_t subBlockNum = AscendC::GetSubBlockNum();
+
+        uint32_t qNSplitSubBlock = qNBlockSize / subBlockNum;
+        uint32_t qNThisSubBlock = (qNBlockSize == 1)   ? 0
+                                  : (subBlockIdx == 1) ? (qNBlockSize - qNSplitSubBlock)
+                                                       : qNSplitSubBlock;
+        uint32_t rowSplitSubBlock = (qNBlockSize == 1) ? (qSBlockSize / 2) : (qSBlockSize * qNSplitSubBlock);
+        uint32_t rowActualThisSubBlock = (subBlockIdx == 1) ? (rowNum - rowSplitSubBlock) : rowSplitSubBlock;
+        uint32_t rowOffsetThisSubBlock = subBlockIdx * rowSplitSubBlock;
+
+        uint32_t tokenNumPerHeadThisSubBlock = Min(qSBlockSize, rowActualThisSubBlock);
+        uint32_t maskOffsetThisSubBlock = (qNBlockSize == 1) ? rowOffsetThisSubBlock : 0;
+
+        uint32_t gmOffsetMaskRow;
+        uint32_t gmOffsetMaskColumn;
+        uint32_t maskColumn;
+        uint32_t addMaskUbOffset;
+        int64_t diagColLocal = triUp - static_cast<int64_t>(kvSStartIdx);
+        if (diagColLocal >= 0) {
+            uint32_t diagU = static_cast<uint32_t>(diagColLocal);
+            addMaskUbOffset = RoundDown(diagU, BLOCK_SIZE_IN_BYTE);
+            gmOffsetMaskRow = diagU - addMaskUbOffset;
+            gmOffsetMaskColumn = 0;
+            maskColumn = columnNum - addMaskUbOffset;
+        } else {
+            gmOffsetMaskRow = 0;
+            // A diagonal farther left than this Q tile masks every element.
+            // Use an equivalent in-range all-one triangle slice, including
+            // append writeback blocks far beyond the causal visible range.
+            gmOffsetMaskColumn =
+                static_cast<uint32_t>(AscendC::Std::min(-diagColLocal, static_cast<int64_t>(qSBlockSize)));
+            maskColumn = columnNum;
+            addMaskUbOffset = 0;
+        }
+        uint32_t maskColumnRound = RoundUp(maskColumn, BLOCK_SIZE_IN_BYTE);
+
+        int64_t offsetMask =
+            layoutMask.GetOffset(MatrixCoord(gmOffsetMaskRow + maskOffsetThisSubBlock, gmOffsetMaskColumn));
+        auto gMaskThisSubBlock = gMask[offsetMask];
+        auto layoutMaskThisSubBlock = layoutMask;
+
+        uint32_t maxRowNumPerLoop = MAX_UB_S_ELEM_NUM / columnNumRound;
+        uint32_t rowNumTile = RoundDown(maxRowNumPerLoop, FLOAT_BLOCK_SIZE);
+        rowNumTile = AscendC::Std::min(rowNumTile, FLOAT_VECTOR_SIZE);
+        uint32_t rowLoopNum = CeilDiv(rowActualThisSubBlock, rowNumTile);
+        uint32_t preLoad = 1;
+
+        if (rowActualThisSubBlock == 0) {
+            Arch::CrossCoreWaitFlag(qkReady);
+            return;
+        }
+        for (uint32_t rowLoopIdx = 0; rowLoopIdx < rowLoopNum + preLoad; rowLoopIdx++) {
+            if (rowLoopIdx < rowLoopNum) {
+                uint32_t pingpongFlag = softmaxPingPongFlag % 2;
+                uint32_t rowOffsetCurLoop = rowLoopIdx * rowNumTile;
+                uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
+                uint32_t rowNumCurLoop =
+                    (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
+                // loop 0 mask load before cross core sync
+                if (rowLoopIdx == 0) {
+                    // the token idx of the start token of the prologue part
+                    uint32_t proTokenIdx = rowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
+                    // the token num of the prologue part
+                    uint32_t proTokenNum =
+                        Min(rowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) % tokenNumPerHeadThisSubBlock;
+                    // the token num of the epilogue part
+                    uint32_t integralHeadNum = (rowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
+                    // the number of integral heads within a cycle
+                    uint32_t epiTokenNum = rowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+                    CopyMaskGmToUb(gMaskThisSubBlock, maskColumn, maskColumnRound, maskStride,
+                                   tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum, epiTokenNum,
+                                   false);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                    Arch::CrossCoreWaitFlag(qkReady);
+                }
+                int64_t offsetInput = layoutInput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
+                auto gInputCurLoop = gInput[offsetInput];
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(pingpongFlag);
+                CopySGmToUb(gInputCurLoop, (pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound,
+                            columnNumPad);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+            }
+            if (rowLoopIdx >= preLoad) {
+                uint32_t delayedRowLoopIdx = rowLoopIdx - preLoad;
+                uint32_t pingpongFlag = (softmaxPingPongFlag - 1) % 2;
+                uint32_t rowOffsetCurLoop = delayedRowLoopIdx * rowNumTile;
+                uint32_t rowNumCurLoop =
+                    (delayedRowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+                // EVENT_ID2 starts set; also wait for both unmasked P stores before mask conversion.
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+                UpCastMask<half, ElementMask>(maskUbTensor16, maskUbTensor, rowNumCurLoop, columnNumRound);
+                UpCastMask<float, half>(maskUbTensor32, maskUbTensor16, rowNumCurLoop, columnNumRound);
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+                ScaleS((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                if constexpr (HAS_SOFTCAP_) {
+                    ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                }
+                ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, maskColumnRound,
+                          addMaskUbOffset);
+                // P and mask share UB: finish SubCoreCompute (CopyP + Set EVENT_ID0)
+                // before prefetching the next mask tile.
+                uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
+                int64_t offsetOutput = layoutOutput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
+                auto gOutputCurLoop = gOutput[offsetOutput];
+                auto layoutOutputCurLoop = layoutOutput.GetTileLayout(MatrixCoord(rowNumCurLoop, columnNum));
+                SubCoreCompute<true>(gOutputCurLoop, layoutOutputCurLoop, rowOffsetCurLoop, isFirstStackTile, 0,
+                                     (delayedRowLoopIdx == 0), (delayedRowLoopIdx == rowLoopNum - 1), columnNumRound,
+                                     pingpongFlag, curStackTileMod, taskStateSlot, isSplitKV);
+                // next loop mask load (after P copy releases shared UB via EVENT_ID0)
+                if (rowLoopIdx < rowLoopNum) {
+                    uint32_t nextRowOffsetCurLoop = rowLoopIdx * rowNumTile;
+                    uint32_t nextRowNumCurLoop =
+                        (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - nextRowOffsetCurLoop) : rowNumTile;
+                    uint32_t proTokenIdx = nextRowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
+                    uint32_t proTokenNum = Min(nextRowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) %
+                                           tokenNumPerHeadThisSubBlock;
+                    uint32_t integralHeadNum = (nextRowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
+                    uint32_t epiTokenNum =
+                        nextRowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+                    CopyMaskGmToUb(gMaskThisSubBlock, maskColumn, maskColumnRound, maskStride,
+                                   tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum, epiTokenNum,
+                                   false);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                }
+            }
+            if (rowLoopIdx < rowLoopNum) {
+                softmaxPingPongFlag++;
+            }
+        }
+    }
+
+    __aicore__ inline void
+    operator()(AscendC::GlobalTensor<ElementOutput> gOutput, AscendC::GlobalTensor<ElementInput> gInput,
+               AscendC::GlobalTensor<ElementMask> gMask, const LayoutOutput& layoutOutput,
+               const LayoutInput& layoutInput, const LayoutInput& layoutMask, GemmCoord actualBlockShape,
+               uint32_t isFirstStackTile, uint32_t qSBlockSize, uint32_t qNBlockSize, uint32_t curStackTileMod,
+               uint32_t taskStateSlot, Arch::CrossCoreFlag qkReady, uint32_t& softmaxPingPongFlag, int64_t kvSStartIdx,
+               bool doTriUPreMask, bool doTriUNextMask, int64_t preTokenStartLen, int64_t preTokenEndLen,
+               int64_t nextTokenStartLen, int64_t nextTokenEndLen, bool isSplitKV = false)
+    {
+        uint32_t rowNum = actualBlockShape.m();
+        uint32_t columnNum = actualBlockShape.n();
+        uint32_t columnNumRound = RoundUp(columnNum, BLOCK_SIZE_IN_BYTE);
+        uint32_t columnNumPad = layoutInput.stride(0);
+        uint32_t maskStride = layoutMask.stride(0);
+        uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+        uint32_t subBlockNum = AscendC::GetSubBlockNum();
+
+        uint32_t qNSplitSubBlock = qNBlockSize / subBlockNum;
+        uint32_t qNThisSubBlock = (qNBlockSize == 1)   ? 0
+                                  : (subBlockIdx == 1) ? (qNBlockSize - qNSplitSubBlock)
+                                                       : qNSplitSubBlock;
+        uint32_t rowSplitSubBlock = (qNBlockSize == 1) ? (qSBlockSize / 2) : (qSBlockSize * qNSplitSubBlock);
+        uint32_t rowActualThisSubBlock = (subBlockIdx == 1) ? (rowNum - rowSplitSubBlock) : rowSplitSubBlock;
+        uint32_t rowOffsetThisSubBlock = subBlockIdx * rowSplitSubBlock;
+
+        uint32_t tokenNumPerHeadThisSubBlock = Min(qSBlockSize, rowActualThisSubBlock);
+        uint32_t maskOffsetThisSubBlock = (qNBlockSize == 1) ? rowOffsetThisSubBlock : 0;
+
+        uint32_t addMaskUbOffset = 0;
+
+        uint32_t gmOffsetMaskRowPre = 0;
+        uint32_t gmOffsetMaskColumnPre = 0;
+        uint32_t maskColumnPre = 0;
+
+        uint32_t gmOffsetMaskRowNext = 0;
+        uint32_t gmOffsetMaskColumnNext = 0;
+        uint32_t maskColumnNext = 0;
+        if (doTriUPreMask) {
+            if (preTokenStartLen > kvSStartIdx) {
+                gmOffsetMaskRowPre = preTokenStartLen - kvSStartIdx - 1;
+                gmOffsetMaskColumnPre = 0;
+                maskColumnPre = columnNumRound;
+            } else {
+                gmOffsetMaskRowPre = 0;
+                gmOffsetMaskColumnPre = kvSStartIdx - preTokenStartLen + 1;
+                maskColumnPre = columnNumRound;
+            }
+        }
+        if (doTriUNextMask) {
+            if (nextTokenStartLen > kvSStartIdx) {
+                gmOffsetMaskRowNext = nextTokenStartLen - kvSStartIdx;
+                gmOffsetMaskColumnNext = 0;
+                maskColumnNext = columnNumRound;
+            } else {
+                gmOffsetMaskRowNext = 0;
+                gmOffsetMaskColumnNext = kvSStartIdx - nextTokenStartLen;
+                maskColumnNext = columnNumRound;
+            }
+        }
+        uint32_t columnNumRoundPre = RoundUp(maskColumnPre, BLOCK_SIZE_IN_BYTE);
+        int64_t offsetMaskPre =
+            layoutMask.GetOffset(MatrixCoord(gmOffsetMaskRowPre + maskOffsetThisSubBlock, gmOffsetMaskColumnPre));
+        auto gMaskThisSubBlockPre = gMask[offsetMaskPre];
+
+        uint32_t columnNumRoundNext = RoundUp(maskColumnNext, BLOCK_SIZE_IN_BYTE);
+        int64_t offsetMaskNext =
+            layoutMask.GetOffset(MatrixCoord(gmOffsetMaskRowNext + maskOffsetThisSubBlock, gmOffsetMaskColumnNext));
+        auto gMaskThisSubBlockNext = gMask[offsetMaskNext];
+        uint32_t maxRowNumPerLoop = MAX_UB_S_ELEM_NUM / columnNumRound;
+        uint32_t rowNumTile = RoundDown(maxRowNumPerLoop, FLOAT_BLOCK_SIZE);
+        rowNumTile = AscendC::Std::min(rowNumTile, FLOAT_VECTOR_SIZE);
+        uint32_t rowLoopNum = CeilDiv(rowActualThisSubBlock, rowNumTile);
+        uint32_t preLoad = 1;
+
+        if (rowActualThisSubBlock == 0) {
+            Arch::CrossCoreWaitFlag(qkReady);
+            return;
+        }
+
+        for (uint32_t rowLoopIdx = 0; rowLoopIdx < rowLoopNum + preLoad; rowLoopIdx++) {
+            if (rowLoopIdx < rowLoopNum) {
+                uint32_t pingpongFlag = softmaxPingPongFlag % 2;
+                uint32_t rowOffsetCurLoop = rowLoopIdx * rowNumTile;
+                uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
+                uint32_t rowNumCurLoop =
+                    (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
+                // loop 0 mask load before cross core sync
+                if (rowLoopIdx == 0) {
+                    // the token idx of the start token of the prologue part
+                    uint32_t proTokenIdx = rowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
+                    // the token num of the prologue part
+                    uint32_t proTokenNum =
+                        Min(rowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) % tokenNumPerHeadThisSubBlock;
+                    // the token num of the epilogue part
+                    uint32_t integralHeadNum = (rowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
+                    // the number of integral heads within a cycle
+                    uint32_t epiTokenNum = rowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+                    if (doTriUPreMask && doTriUNextMask) {
+                        CopyMaskGmToUb(gMaskThisSubBlockPre, maskColumnPre, columnNumRoundPre, maskStride,
+                                       tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum,
+                                       epiTokenNum, false);
+                    } else if (doTriUPreMask) {
+                        CopyMaskGmToUb(gMaskThisSubBlockPre, maskColumnPre, columnNumRoundPre, maskStride,
+                                       tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum,
+                                       epiTokenNum, false);
+                    } else if (doTriUNextMask) {
+                        CopyMaskGmToUb(gMaskThisSubBlockNext, maskColumnNext, columnNumRoundNext, maskStride,
+                                       tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum,
+                                       epiTokenNum, true);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                    Arch::CrossCoreWaitFlag(qkReady);
+                }
+                int64_t offsetInput = layoutInput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
+                auto gInputCurLoop = gInput[offsetInput];
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(pingpongFlag);
+                CopySGmToUb(gInputCurLoop, (pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound,
+                            columnNumPad);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+            }
+            if (rowLoopIdx >= preLoad) {
+                uint32_t delayedRowLoopIdx = rowLoopIdx - preLoad;
+                uint32_t pingpongFlag = (softmaxPingPongFlag - 1) % 2;
+                uint32_t rowOffsetCurLoop = delayedRowLoopIdx * rowNumTile;
+                uint32_t rowNumCurLoop =
+                    (delayedRowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                // SWA mask conversion must wait for the aliased P staging buffers.
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+                if (doTriUPreMask && doTriUNextMask) {
+                    OperatePreMaskUb(rowNumCurLoop, columnNumRound);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+                    ScaleS((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                    if constexpr (HAS_SOFTCAP_) {
+                        ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                    }
+                    ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, columnNumRoundPre,
+                              addMaskUbOffset);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID6);
+                    if (doTriUNextMask) {
+                        uint32_t proTokenIdx = rowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
+                        // the token num of the prologue part
+                        uint32_t proTokenNum = Min(rowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) %
+                                               tokenNumPerHeadThisSubBlock;
+                        // the token num of the epilogue part
+                        uint32_t integralHeadNum = (rowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
+                        // the number of integral heads within a cycle
+                        uint32_t epiTokenNum =
+                            rowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID6);
+                        CopyMaskGmToUb(gMaskThisSubBlockNext, maskColumnNext, columnNumRoundNext, maskStride,
+                                       tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum,
+                                       epiTokenNum, true);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
+                        OperateNextMaskUb(rowNumCurLoop, columnNumRound);
+                        ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, columnNumRoundNext,
+                                  addMaskUbOffset);
+                    }
+                } else if (doTriUPreMask) {
+                    OperatePreMaskUb(rowNumCurLoop, columnNumRound);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+                    ScaleS((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                    if constexpr (HAS_SOFTCAP_) {
+                        ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                    }
+                    ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, columnNumRoundPre,
+                              addMaskUbOffset);
+                } else if (doTriUNextMask) {
+                    OperateNextMaskUb(rowNumCurLoop, columnNumRound);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
+                    ScaleS((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                    if constexpr (HAS_SOFTCAP_) {
+                        ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
+                    }
+                    ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, columnNumRoundNext,
+                              addMaskUbOffset);
+                }
+                // P and mask share UB: finish SubCoreCompute (CopyP + Set EVENT_ID0)
+                // before prefetching the next mask tile.
+                uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
+                int64_t offsetOutput = layoutOutput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
+                auto gOutputCurLoop = gOutput[offsetOutput];
+                auto layoutOutputCurLoop = layoutOutput.GetTileLayout(MatrixCoord(rowNumCurLoop, columnNum));
+                SubCoreCompute<true>(gOutputCurLoop, layoutOutputCurLoop, rowOffsetCurLoop, isFirstStackTile, 0,
+                                     (delayedRowLoopIdx == 0), (delayedRowLoopIdx == rowLoopNum - 1), columnNumRound,
+                                     pingpongFlag, curStackTileMod, taskStateSlot, isSplitKV, false);
+                // next loop mask load (after P copy releases shared UB via EVENT_ID0)
+                if (rowLoopIdx < rowLoopNum) {
+                    uint32_t nextRowOffsetCurLoop = rowLoopIdx * rowNumTile;
+                    uint32_t nextRowNumCurLoop =
+                        (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - nextRowOffsetCurLoop) : rowNumTile;
+                    uint32_t proTokenIdx = nextRowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
+                    uint32_t proTokenNum = Min(nextRowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) %
+                                           tokenNumPerHeadThisSubBlock;
+                    uint32_t integralHeadNum = (nextRowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
+                    uint32_t epiTokenNum =
+                        nextRowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+                    if (doTriUPreMask && doTriUNextMask) {
+                        CopyMaskGmToUb(gMaskThisSubBlockPre, maskColumnPre, columnNumRoundPre, maskStride,
+                                       tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum,
+                                       epiTokenNum, false);
+                    } else if (doTriUPreMask) {
+                        CopyMaskGmToUb(gMaskThisSubBlockPre, maskColumnPre, columnNumRoundPre, maskStride,
+                                       tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum,
+                                       epiTokenNum, false);
+                    } else if (doTriUNextMask) {
+                        CopyMaskGmToUb(gMaskThisSubBlockNext, maskColumnNext, columnNumRoundNext, maskStride,
+                                       tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum,
+                                       epiTokenNum, true);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                }
+            }
+            if (rowLoopIdx < rowLoopNum) {
+                softmaxPingPongFlag++;
+            }
+        }
+    }
+
+  private:
+    float scaleValue;
+    float softcapValue;
+    // FA4 阈值跳过:当某行新旧 rowmax 的增量(自然对数域,已含 scale)不超过该阈值时,
+    // 保持旧 rowmax 作为平移基准,从而令 correction dm=exp(0)=1,跳过对 gl/O 的 rescale。
+    // <=0 表示关闭该优化,退回逐块更新的原始行为。阈值语义见 op-notes/FAV4.md。
+    float rescaleThreshold{0.0f};
+    AscendC::LocalTensor<float> lsUbTensor;
+    AscendC::LocalTensor<ElementOutput> lpUbTensor;
+    AscendC::LocalTensor<ElementMask> maskUbTensor;
+    AscendC::LocalTensor<half> maskUbTensor16;
+    AscendC::LocalTensor<float> maskUbTensor32;
+    AscendC::LocalTensor<float> lmUbTensor;
+    AscendC::LocalTensor<float> hmUbTensor;
+    AscendC::LocalTensor<float> gmUbTensor;
+    AscendC::LocalTensor<float> dmUbTensor;
+    AscendC::LocalTensor<float> llUbTensor;
+    AscendC::LocalTensor<float> tvUbTensor;
+    AscendC::LocalTensor<float> glUbTensor;
+    AscendC::LocalTensor<float> softcapUbTensor;
+};
+
+} // namespace Catlass::Epilogue::Block
+
+#endif
