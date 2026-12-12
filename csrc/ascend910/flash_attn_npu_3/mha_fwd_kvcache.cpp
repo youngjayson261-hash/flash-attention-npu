@@ -182,6 +182,15 @@ class FAInferKernel {
         maskType = fATilingData->maskType;
         windowSizeLeft = fATilingData->windowSizeLeft;
         windowSizeRight = fATilingData->windowSizeRight;
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            gTreeMask.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.mask));
+            treeMaskStride = params.tiling.maskRowStride;
+            usePackedMask = params.maskPacked != nullptr;
+            if (usePackedMask) {
+                gTreeMaskPacked.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.maskPacked));
+                treeMaskPackedStride = params.tiling.maskPackedRowStride;
+            }
+        }
         scaleValue = params.tiling.scaleValue;
         softcapValue = params.tiling.softcapValue;
         maxQSeqlen = fATilingData->maxQSeqlen;
@@ -396,6 +405,9 @@ class FAInferKernel {
         epilogueOnlineSoftmax.init(resource, scaleValue, softcapValue);
         if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
             epilogueOnlineSoftmax.InitArithMask(resource);
+        }
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            epilogueOnlineSoftmax.InitTreeMask(resource);
         }
         epilogueRescaleO.init(resource);
 
@@ -678,6 +690,9 @@ class FAInferKernel {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
         if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
             epilogueOnlineSoftmax.ReleaseArithMaskEvents();
+        }
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            epilogueOnlineSoftmax.ReleaseTreeMaskEvents();
         }
 #endif
         AscendC::PipeBarrier<PIPE_ALL>();
@@ -1082,6 +1097,11 @@ class FAInferKernel {
                 causalLastNoMaskTile = kvStartOld + (causalTriUp + 1U - kvSeqlenOld) / kvStackLen - 1U;
             }
         }
+        uint64_t treeMaskTokenBase = 0;
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            treeMaskTokenBase =
+                static_cast<uint64_t>(prevQSeqlenSum) + static_cast<uint64_t>(qSBlockIdx) * curQSBlockTile;
+        }
 #endif
         for (uint32_t kvSIdx = kvStart; kvSIdx < kvEnd + pipelineDrain; ++kvSIdx) {
             if (kvSIdx < kvEnd) {
@@ -1239,6 +1259,21 @@ class FAInferKernel {
                             FLASH_DECODE_FLAG ? isSplitKV : false, startsWithMaskTile, startsWithMaskThenNomaskFlag);
                         startsWithMaskTile = false;
                     }
+                } else if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+                    if constexpr (FLASH_DECODE_FLAG) {
+                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
+                                              softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
+                                              desc.taskStateSlot, qkReady, softmaxPingPongFlag, gTreeMask,
+                                              treeMaskTokenBase, kvSStartIdx * sizeof(uint8_t), treeMaskStride,
+                                              gTreeMaskPacked, treeMaskPackedStride, usePackedMask, totalTaskNum,
+                                              isSplitKV);
+                    } else {
+                        epilogueOnlineSoftmax(
+                            gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK, softmaxTaskPlan,
+                            desc.firstStack, qSBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
+                            softmaxPingPongFlag, gTreeMask, treeMaskTokenBase, kvSStartIdx * sizeof(uint8_t),
+                            treeMaskStride, gTreeMaskPacked, treeMaskPackedStride, usePackedMask, totalTaskNum, false);
+                    }
                 } else {
                     if constexpr (FLASH_DECODE_FLAG) {
                         epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
@@ -1374,6 +1409,11 @@ class FAInferKernel {
     uint32_t maxQSeqlen;
     uint32_t maxKvSeqlen;
     uint32_t kvStackLen = MAX_KV_STACK_LEN;
+    AscendC::GlobalTensor<uint8_t> gTreeMask;
+    uint64_t treeMaskStride = 0;
+    AscendC::GlobalTensor<uint8_t> gTreeMaskPacked;
+    uint64_t treeMaskPackedStride = 0;
+    bool usePackedMask = false;
     // Append-KV: per-batch new length (0 = disabled) and cache capacity.
     uint32_t kvNewSeqlen;
     uint32_t kvCacheSeqlen;
@@ -1426,7 +1466,7 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
                                    GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen,
                                    GM_ADDR actualKvseqlen, GM_ADDR workspace, FAInferTilingParams tiling, GM_ADDR kNew,
                                    GM_ADDR vNew, GM_ADDR seqUsedQ = nullptr, GM_ADDR seqUsedKv = nullptr,
-                                   int64_t kvSeqlenAllocated = 0, GM_ADDR qv = nullptr)
+                                   int64_t kvSeqlenAllocated = 0, GM_ADDR qv = nullptr, GM_ADDR maskPacked = nullptr)
 {
     AscendC::SetSyncBaseAddr(fftsAddr);
 
@@ -1481,8 +1521,9 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
 
     using SplitInfoType = splitNode[25];
     using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
-    FAIKernelParams params{q,         k,      v,    mask, blockTables, actualQseqlen, actualKvseqlen,    o, lse,
-                           workspace, tiling, kNew, vNew, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
+    FAIKernelParams params{q,   k,         v,      mask, blockTables, actualQseqlen, actualKvseqlen, o,
+                           lse, workspace, tiling, kNew, vNew,        seqUsedQ,      seqUsedKv,      kvSeqlenAllocated,
+                           qv,  maskPacked};
     // Select the specialization from device metadata.
     if constexpr (PagedCacheFlag) {
         if (reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr)->flashDecodeFlag != 0U) {
