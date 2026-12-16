@@ -37,6 +37,7 @@
 #include "fa_block.h"
 #include "rescale_o.hpp"
 #include "online_softmax.hpp"
+#include "../../fa3_custom_mask/ascend950/tree_softmax.hpp"
 #include "init_outputs.hpp"
 #include "qk_matmul.hpp"
 #include "qk_matmul_DN.hpp"
@@ -1310,8 +1311,10 @@ __schedmode__(1) CATLASS_GLOBAL
     using PType = Gemm::GemmType<ElementP, LayoutPDummy>;
     using SType = Gemm::GemmType<ElementS, LayoutS>;
     using MaskType = Gemm::GemmType<ElementMask, LayoutMask>;
-    using EpilogueOnlineSoftmax =
-        Epilogue::Block::BlockEpilogue<DispatchPolicyOnlineSoftmax, PType, SType, MaskType, TileCopySoftmax>;
+    using EpilogueOnlineSoftmax = std::conditional_t<
+        maskCategory == MaskCategory::MASK_TREE,
+        Epilogue::Block::TreeSoftmax<PType, MaskType, TileCopySoftmax, HasSoftcap>,
+        Epilogue::Block::BlockEpilogue<DispatchPolicyOnlineSoftmax, PType, SType, MaskType, TileCopySoftmax>>;
     // 处理单个tile内P和Value的matmul
     using L1TileShapePV = Shape<Int<128>, Int<128>, Int<128>>;
     using L0TileShapePV = Shape<Int<128>, Int<128>, Int<128>>;

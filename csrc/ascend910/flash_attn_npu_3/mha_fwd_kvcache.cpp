@@ -17,6 +17,7 @@
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "online_softmax.hpp"
+#include "../../fa3_custom_mask/ascend910/tree_softmax.hpp"
 #include "rescale_o.hpp"
 #include "init_outputs.hpp"
 #include "catlass/epilogue/dispatch_policy.hpp"
@@ -1533,7 +1534,10 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
     using DispatchPolicyOnlineSoftmax = Epilogue::EpilogueAtlasA2OnlineSoftmaxT<lseMode, IntermCalcPrec, HAS_SOFTCAP>;
     using PType = Gemm::GemmType<ElementP, LayoutP>;
     using maskType = Gemm::GemmType<ElementMask, LayoutMask>;
-    using EpilogueOnlineSoftmax = Epilogue::Block::BlockEpilogue<DispatchPolicyOnlineSoftmax, PType, SType, maskType>;
+    using BaseSoftmax = Epilogue::Block::BlockEpilogue<DispatchPolicyOnlineSoftmax, PType, SType, maskType>;
+    using EpilogueOnlineSoftmax = std::conditional_t<maskCategory == FaiKenel::MaskType::MASK_TREE,
+                                                   Epilogue::Block::TreeSoftmax910<BaseSoftmax, HAS_SOFTCAP>,
+                                                   BaseSoftmax>;
 
     using L1TileShapePV = GemmShape<128, 128, 256>;
     using L0TileShapePV = GemmShape<128, 128, 128>;
